@@ -1,0 +1,18 @@
+# Build & experiment artifacts (never commit binaries or vendor blobs)
+build/
+work/
+dist/
+*.o
+*.so
+*.so.*
+*.a
+*.bin
+*.spv
+*.ll
+*.s
+*.mbs2
+*.log
+*.ppm
+*.png
+phase0/bin/
+phase0/dumps/
