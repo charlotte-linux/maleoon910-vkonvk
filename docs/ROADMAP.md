@@ -32,6 +32,6 @@
 
 - **Phase 0（✅ 完成）**：BiSheng 驯服、87 项选项映射、100/100 批量回归、直连 Vulkan GS 与 80k-word 超大着色器压测（见 `docs/PHASE0-REPORT.md`）。
 - **Phase 0.5（✅ 完成）**：实机验证 `tess_tri_subdiv`（TCS+TES 逐位一致）、`vs_bda_load`（零 VBO/零 `Int64` 顶点拉取逐位一致）、`vs_bda_store` & `vs_ssbo_store`（VS 直写内存精确通过），全部 4/4 PASS（见 `phase0/test_vk_tess_vsstore.c` 与 `docs/PHASE0-REPORT.md`）。
-- **Phase 1（第 1 周）**：基于 Mesa 26.3 搭建 `src/vulkan/maleoon` ICD 骨架，接入 `vk_wsi`（开启 Kopper）、内建 `cmpbe` 垫片、迁入现有 Layer 的 DMA-BUF 与 Dynamic Rendering。
+- **Phase 1（✅ 完成）**：基于 Mesa 26.3.2 搭建 `src/vulkan/maleoon` 单文件 ICD（零 LLVM，2.77 MiB），接入上游 `vk_wsi`（Wayland 原生 `vkcube` 与 Kopper `es2gears_wayland` 贯通）、内建 FS Pass 8 `-O1` 自动驯服、迁入 DMA-BUF / Dynamic Rendering / `robustness2` / `maintenance4,5` / `copy_commands2` / `provoking_vertex`，全量 7 组回归 100% 通过（见 `docs/PHASE1-REPORT.md`）。
 - **Phase 2（第 2–3 周）**：用 `SPIRV-Tools` 实现 `VK_EXT_vertex_attribute_divisor`、`VK_EXT_transform_feedback` 与 TBDR `dualSrcBlend`/`logicOp`，解锁 **OpenGL ES 3.2 + 桌面 OpenGL 3.3 Core**，点亮 KWin 6 / Firefox / OBS / GTK4 / Qt6。
 - **Phase 3（第 4–5 周）**：移植 BC1–BC7 Compute 解码、按需补齐 `extended_dynamic_state` 降卡顿、验证 Xwayland Glamor 与 Flatpak 并完成发行版打包。

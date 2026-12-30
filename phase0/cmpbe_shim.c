@@ -180,6 +180,15 @@ static void apply_overrides(void *opts) {
 		const struct cmpbe_opt_desc *desc = find_opt_by_name(p, klen);
 		if (desc) {
 			uint32_t oldv = *(uint32_t *)(base + desc->offset);
+			/* Sanity guard: never write through a stale stack pointer */
+			if (desc->id == 1 && oldv > 4) {
+				if (g_log_enabled) {
+					fprintf(stderr, "[cmpbe_shim]   SKIP suspicious %s=%u (stale opts=%p)\n",
+						desc->name, oldv, opts);
+				}
+				p = end;
+				continue;
+			}
 			*(uint32_t *)(base + desc->offset) = val;
 			if (g_log_enabled) {
 				fprintf(stderr, "[cmpbe_shim]   override %s (id=%u, off=%u): %u -> %u\n",
@@ -310,22 +319,28 @@ void *cmpbe_v2_compile_multiple_shaders(
 	const char *idx_flt = getenv("CMPBE_SHIM_OPT_IDX");
 	int want_idx = (idx_flt && idx_flt[0]) ? atoi(idx_flt) : -1;
 
+	int base_idx = (tls_opts_cnt > (int)shader_count) ? (tls_opts_cnt - (int)shader_count) : 0;
+	int live_cnt = tls_opts_cnt - base_idx;
+
 	if (want_pass == 0 || (int)arg6 == want_pass) {
-		for (int i = 0; i < tls_opts_cnt; i++) {
+		for (int i = 0; i < live_cnt; i++) {
 			if (want_idx < 0 || i == want_idx)
-				apply_overrides(tls_opts_list[i]);
+				apply_overrides(tls_opts_list[base_idx + i]);
 		}
 	}
-	void *first_opts = (tls_opts_cnt > 0) ? tls_opts_list[0] : NULL;
+	void *first_opts = (live_cnt > 0) ? tls_opts_list[base_idx] : NULL;
 	dump_options_and_shaders(seq, first_opts, shader_count, shader_srcs, shader_lens, stages, arg6, arg7);
 
 	void *res = g_real_compile_multi(arg0, shader_count, shader_srcs, shader_lens,
 					 arg4, stages, arg6, arg7, arg8, arg9);
-	if (arg6 == 8) /* backend pass done: reset opts list for next pipeline */
+	/* Pass 7 (SPIR-V -> BIR) is immediately followed by Pass 8 (BIR -> ISA)
+	 * reusing the same opts structs. Any other pass (Pass 8 or combined Pass 15)
+	 * finishes the pipeline and its stack-allocated opts become invalid on return. */
+	if (arg6 != 7)
 		tls_opts_cnt = 0;
 	if (g_log_enabled) {
 		fprintf(stderr, "[cmpbe_shim] compile #%u (arg6=%u, opts_applied=%d) -> ret=%p\n",
-			seq, arg6, tls_opts_cnt, res);
+			seq, arg6, live_cnt, res);
 	}
 	return res;
 }

@@ -4,6 +4,8 @@ SHLIB   := -shared -fPIC
 
 WORK    := work
 BIN     := phase0/bin
+MESA    := $(WORK)/mesa
+MBUILD  := $(WORK)/build-mesa
 
 SHIMS   := $(WORK)/libmaleoon_cmpbe_shim_v200.so.15 \
            $(WORK)/libvulkan_phase0.so \
@@ -17,9 +19,9 @@ TESTS   := $(BIN)/probe_hidden_exts \
            $(BIN)/test_vk_tess_vsstore \
            $(BIN)/test_batch_stress
 
-.PHONY: all work phase0 test test-quick clean
+.PHONY: all work phase0 icd test test-quick test-icd test-icd-full clean distclean
 
-all: phase0
+all: icd
 
 $(WORK)/libhvgr.so $(WORK)/maleoon_phase0_icd.json $(WORK)/VkLayer_maleoon_zink.json: scripts/setup_phase0_work.py
 	python3 scripts/setup_phase0_work.py
@@ -62,13 +64,31 @@ work: $(WORK)/libhvgr.so $(WORK)/maleoon_phase0_icd.json $(WORK)/VkLayer_maleoon
 
 phase0: work $(TESTS)
 
+# Phase 1+: Mesa 26.3.2 maleoon-vkonvk single-file ICD (zero LLVM, zero Gallium)
+icd: work
+	python3 scripts/setup_mesa_tree.py
+	@if [ ! -f "$(MBUILD)/build.ninja" ]; then \
+		meson setup "$(MBUILD)" "$(MESA)" \
+			-Dplatforms=wayland,x11 \
+			-Dgallium-drivers= \
+			-Dvulkan-drivers=maleoon \
+			-Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
+			-Dllvm=disabled -Dvideo-codecs= \
+			-Dbuildtype=debugoptimized \
+			-Dc_link_args=-fuse-ld=mold -Dcpp_link_args=-fuse-ld=mold; \
+	fi
+	ninja -C "$(MBUILD)" -j4 src/vulkan/maleoon/libvulkan_maleoon910.so
+	cp -f "$(MBUILD)/src/vulkan/maleoon/libvulkan_maleoon910.so" "$(WORK)/libvulkan_maleoon910.so"
+	python3 -c 'import json, os; p=os.path.abspath("$(WORK)"); json.dump({"file_format_version":"1.0.0","ICD":{"library_path":p+"/libvulkan_maleoon910.so","api_version":"1.2.250"}}, open(p+"/maleoon_vkonvk_icd.json","w"), indent=4)'
+	@echo "Built $(WORK)/libvulkan_maleoon910.so and $(WORK)/maleoon_vkonvk_icd.json"
+
 test-quick: phase0
-	@echo "=== [1/4] Varying repro (OPT=1 FS Pass 8) ==="
+	@echo "=== [1/5] Varying repro (OPT=1 FS Pass 8) ==="
 	./scripts/run_zink_phase0.sh ./$(BIN)/test_varying_repro
-	@echo "=== [2/4] 10-case Desktop/3D Shader Suite ==="
+	@echo "=== [2/5] 10-case Desktop/3D Shader Suite ==="
 	LIBGL_ALWAYS_SOFTWARE=1 ./$(BIN)/test_shader_suite --dump $(WORK)/suite_golden.bin
 	./scripts/run_zink_phase0.sh ./$(BIN)/test_shader_suite --check $(WORK)/suite_golden.bin
-	@echo "=== [3/4] Desktop GL 2.1 Primitive Probe ==="
+	@echo "=== [3/5] Desktop GL 2.1 Primitive Probe ==="
 	./scripts/run_zink_phase0.sh ./$(BIN)/test_gs_probe
 	@echo "=== [4/5] Direct Vulkan 1.2 GS + 80k-word Large FS Stress ==="
 	LD_LIBRARY_PATH="$(CURDIR)/$(WORK):/usr/lib64/maleoon910" \
@@ -82,9 +102,35 @@ test-quick: phase0
 	./$(BIN)/test_vk_tess_vsstore
 
 test: test-quick
-	@echo "=== [5/5] 100-Shader Batch Stress Suite vs llvmpipe Golden ==="
+	@echo "=== [6/6] 100-Shader Batch Stress Suite vs llvmpipe Golden ==="
 	LIBGL_ALWAYS_SOFTWARE=1 ./$(BIN)/test_batch_stress --dump $(WORK)/batch_golden.bin
 	./scripts/run_zink_phase0.sh ./$(BIN)/test_batch_stress --check $(WORK)/batch_golden.bin
 
+test-icd: icd $(TESTS)
+	@echo "=== [ICD 1/6] vulkaninfo summary ==="
+	./scripts/run_zink.sh vulkaninfo --summary
+	@echo "=== [ICD 2/6] Varying repro (standalone ICD, no layer!) ==="
+	./scripts/run_zink.sh ./$(BIN)/test_varying_repro
+	@echo "=== [ICD 3/6] 10-case Desktop/3D Shader Suite ==="
+	LIBGL_ALWAYS_SOFTWARE=1 ./$(BIN)/test_shader_suite --dump $(WORK)/suite_golden.bin
+	./scripts/run_zink.sh ./$(BIN)/test_shader_suite --check $(WORK)/suite_golden.bin
+	@echo "=== [ICD 4/6] Desktop GL 2.1 Primitive Probe ==="
+	./scripts/run_zink.sh ./$(BIN)/test_gs_probe
+	@echo "=== [ICD 5/6] Direct Vulkan 1.2 GS + 80k-word Large FS Stress ==="
+	./scripts/run_zink.sh ./$(BIN)/test_vk_gs_large
+	@echo "=== [ICD 6/6] Phase 0.5 Tessellation + VS-BDA Load/Store Probe ==="
+	./scripts/run_zink.sh ./$(BIN)/test_vk_tess_vsstore
+
+test-icd-full: test-icd
+	@echo "=== [ICD 7/7] 100-Shader Batch Stress Suite vs llvmpipe Golden ==="
+	LIBGL_ALWAYS_SOFTWARE=1 ./$(BIN)/test_batch_stress --dump $(WORK)/batch_golden.bin
+	./scripts/run_zink.sh ./$(BIN)/test_batch_stress --check $(WORK)/batch_golden.bin
+
 clean:
+	rm -rf $(BIN) phase0/dumps $(MBUILD) \
+		$(WORK)/libhvgr.so $(WORK)/libmaleoon_cmpbe_shim_v200.so.15 \
+		$(WORK)/libvulkan_phase0.so $(WORK)/libVkLayer_maleoon_zink.so \
+		$(WORK)/libvulkan_maleoon910.so $(WORK)/*.json $(WORK)/*.bin
+
+distclean:
 	rm -rf $(WORK) $(BIN) phase0/dumps
