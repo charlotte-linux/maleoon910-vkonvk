@@ -30,6 +30,7 @@
 #include "wsi_common.h"
 
 #include "maleoon_entrypoints.h"
+#include "maleoon_spirv.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +41,10 @@ extern "C" {
 #define MALEOON_MAX_RPS    256
 #define MALEOON_MAX_FBS    256
 #define MALEOON_MAX_TMPLS  128
+#define MALEOON_AUX_RING_SIZE  (1u * 1024u * 1024u)
+#define MALEOON_AUX_SLOT_ALIGN 512u
+#define MALEOON_FAKE_QPOOL_TAG 0x4d414c5100000000ULL
+#define MALEOON_MAX_TBDR_DS    64
 
 bool maleoon_debug_enabled(void);
 
@@ -85,12 +90,81 @@ struct maleoon_queue {
 VK_DEFINE_HANDLE_CASTS(maleoon_queue, vk.base, VkQueue,
                        VK_OBJECT_TYPE_QUEUE)
 
+struct maleoon_shader_meta {
+   uint32_t *words;
+   size_t nwords;
+   bool has_xfb;
+   bool has_index1;
+};
+
+struct maleoon_buf_meta {
+   VkDeviceSize size;
+   VkDeviceAddress bda;
+   bool has_bda;
+   uint32_t xfb_counter_bytes;
+};
+
+struct maleoon_layout_meta {
+   uint32_t set_count;
+   VkDescriptorSetLayout sets[6];
+   uint32_t pc_max;
+};
+
+struct maleoon_pipe_meta {
+   VkPipelineLayout layout;
+   VkPrimitiveTopology topology;
+   bool has_div;
+   bool has_xfb;
+   uint32_t xfb_strides[MALEOON_MAX_XFB_BUFS];
+   uint32_t binding_strides[16];
+   bool tbdr_blend;
+   VkPipelineLayout tbdr_layout;
+   uint32_t tbdr_set;
+};
+
+struct maleoon_qpool_meta {
+   VkQueryType type;
+   uint32_t count;
+   uint64_t *written;
+   uint64_t *generated;
+};
+
 struct maleoon_cmd_buffer {
    struct vk_object_base base;
    struct maleoon_device *device;
    VkCommandPool pool;
    VkCommandBuffer dispatch_handle;
    struct list_head link;
+
+   /* Active graphics draw / divisor / XFB / TBDR state */
+   VkPipeline bound_gfx_pipe;
+   struct maleoon_pipe_meta bound_pipe;
+   bool has_bound_pipe;
+
+   VkBuffer vbo_buf[16];
+   VkDeviceSize vbo_off[16];
+   uint32_t vbo_stride[16];
+   bool vbo_has_dyn_stride[16];
+
+   VkBuffer xfb_buf[MALEOON_MAX_XFB_BUFS];
+   VkDeviceSize xfb_off[MALEOON_MAX_XFB_BUFS];
+   VkDeviceSize xfb_size[MALEOON_MAX_XFB_BUFS];
+   uint32_t xfb_cursor[MALEOON_MAX_XFB_BUFS];
+   bool xfb_active;
+
+   /* Pending vkCmdUpdateBuffer writes for XFB counter buffers (flushed after EndRenderPass) */
+   VkBuffer xfb_upd_buf[16];
+   VkDeviceSize xfb_upd_off[16];
+   uint32_t xfb_upd_val[16];
+   uint32_t n_xfb_upd;
+
+   VkQueryPool active_xfb_qpool;
+   uint32_t active_xfb_query;
+   bool xfb_query_active;
+
+   bool in_render_pass;
+   VkImageView active_color_views[MALEOON_MAX_COLOR_ATT];
+   uint32_t active_n_color;
 };
 
 VK_DEFINE_HANDLE_CASTS(maleoon_cmd_buffer, base, VkCommandBuffer,
@@ -152,6 +226,11 @@ struct maleoon_tmpl_meta {
    size_t max_bytes;
 };
 
+struct maleoon_tbdr_ds_entry {
+   VkImageView view;
+   VkDescriptorSet ds;
+};
+
 struct maleoon_device {
    struct vk_device vk;
 
@@ -175,6 +254,28 @@ struct maleoon_device {
    VkImageView dummy_img_view;
    VkSampler dummy_sampler;
 
+   /* Persistently-mapped GPU BDA ring buffer for VS-BDA divisor/XFB aux metadata */
+   VkBuffer aux_buf;
+   VkDeviceMemory aux_mem;
+   VkDeviceAddress aux_bda;
+   uint8_t *aux_ptr;
+   uint32_t aux_cursor;
+
+   /* Reserved TBDR subpassInput descriptor infrastructure (dualSrcBlend / logicOp) */
+   VkDescriptorSetLayout tbdr_dsl;
+   VkDescriptorSetLayout empty_dsl;
+   VkDescriptorPool tbdr_pool;
+   struct maleoon_tbdr_ds_entry tbdr_ds_cache[MALEOON_MAX_TBDR_DS];
+   uint32_t tbdr_ds_next;
+
+   /* Dynamic state side tables (protected by state_mutex) */
+   struct hash_table_u64 *shader_map;
+   struct hash_table_u64 *buf_map;
+   struct hash_table_u64 *layout_map;
+   struct hash_table_u64 *pipe_map;
+   struct hash_table_u64 *qpool_map;
+   uint64_t fake_qpool_seq;
+
    /* Dynamic rendering / image / template side tables */
    struct maleoon_img_meta imgs[MALEOON_MAX_IMGS];
    struct maleoon_view_meta views[MALEOON_MAX_VIEWS];
@@ -196,6 +297,9 @@ void maleoon_destroy_physical_device(struct vk_physical_device *_pdevice);
 
 /* Shared helpers (maleoon_device.c / maleoon_render_pass.c) */
 VkExternalMemoryHandleTypeFlags maleoon_translate_handle_types(VkExternalMemoryHandleTypeFlags ht);
+void maleoon_ensure_aux_ring(struct maleoon_device *dev);
+VkDeviceAddress maleoon_lookup_buf_bda(struct maleoon_device *dev, VkBuffer buf, VkDeviceSize *out_size);
+void maleoon_flush_xfb_counter_updates(struct maleoon_cmd_buffer *cb);
 VkRenderPass maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key *k);
 VkFramebuffer maleoon_get_or_create_fb(struct maleoon_device *dev, VkRenderPass rp,
                                        uint32_t n_att, const VkImageView *views,

@@ -17,7 +17,8 @@ TESTS   := $(BIN)/probe_hidden_exts \
            $(BIN)/test_gs_probe \
            $(BIN)/test_vk_gs_large \
            $(BIN)/test_vk_tess_vsstore \
-           $(BIN)/test_batch_stress
+           $(BIN)/test_batch_stress \
+           $(BIN)/test_phase2_features
 
 .PHONY: all work phase0 icd test test-quick test-icd test-icd-full clean distclean
 
@@ -58,6 +59,9 @@ $(BIN)/test_vk_tess_vsstore: phase0/test_vk_tess_vsstore.c | $(BIN)
 	$(CC) $(CFLAGS) $< -o $@ -ldl -lm
 
 $(BIN)/test_batch_stress: phase0/test_batch_stress.c | $(BIN)
+	$(CC) $(CFLAGS) $< -o $@ -ldl -lm
+
+$(BIN)/test_phase2_features: phase0/test_phase2_features.c | $(BIN)
 	$(CC) $(CFLAGS) $< -o $@ -ldl -lm
 
 work: $(WORK)/libhvgr.so $(WORK)/maleoon_phase0_icd.json $(WORK)/VkLayer_maleoon_zink.json $(SHIMS)
@@ -107,22 +111,24 @@ test: test-quick
 	./scripts/run_zink_phase0.sh ./$(BIN)/test_batch_stress --check $(WORK)/batch_golden.bin
 
 test-icd: icd $(TESTS)
-	@echo "=== [ICD 1/6] vulkaninfo summary ==="
+	@echo "=== [ICD 1/7] vulkaninfo summary ==="
 	./scripts/run_zink.sh vulkaninfo --summary
-	@echo "=== [ICD 2/6] Varying repro (standalone ICD, no layer!) ==="
+	@echo "=== [ICD 2/7] Varying repro (standalone ICD, no layer!) ==="
 	./scripts/run_zink.sh ./$(BIN)/test_varying_repro
-	@echo "=== [ICD 3/6] 10-case Desktop/3D Shader Suite ==="
+	@echo "=== [ICD 3/7] 10-case Desktop/3D Shader Suite ==="
 	LIBGL_ALWAYS_SOFTWARE=1 ./$(BIN)/test_shader_suite --dump $(WORK)/suite_golden.bin
 	./scripts/run_zink.sh ./$(BIN)/test_shader_suite --check $(WORK)/suite_golden.bin
-	@echo "=== [ICD 4/6] Desktop GL 2.1 Primitive Probe ==="
+	@echo "=== [ICD 4/7] Desktop GL 2.1 Primitive Probe ==="
 	./scripts/run_zink.sh ./$(BIN)/test_gs_probe
-	@echo "=== [ICD 5/6] Direct Vulkan 1.2 GS + 80k-word Large FS Stress ==="
+	@echo "=== [ICD 5/7] Direct Vulkan 1.2 GS + 80k-word Large FS Stress ==="
 	./scripts/run_zink.sh ./$(BIN)/test_vk_gs_large
-	@echo "=== [ICD 6/6] Phase 0.5 Tessellation + VS-BDA Load/Store Probe ==="
+	@echo "=== [ICD 6/7] Phase 0.5 Tessellation + VS-BDA Load/Store Probe ==="
 	./scripts/run_zink.sh ./$(BIN)/test_vk_tess_vsstore
+	@echo "=== [ICD 7/7] Phase 2 GLES 3.2 + GL 4.0 Core Conformance Suite ==="
+	./scripts/run_zink.sh ./$(BIN)/test_phase2_features
 
 test-icd-full: test-icd
-	@echo "=== [ICD 7/7] 100-Shader Batch Stress Suite vs llvmpipe Golden ==="
+	@echo "=== [ICD 8/8] 100-Shader Batch Stress Suite vs llvmpipe Golden ==="
 	LIBGL_ALWAYS_SOFTWARE=1 ./$(BIN)/test_batch_stress --dump $(WORK)/batch_golden.bin
 	./scripts/run_zink.sh ./$(BIN)/test_batch_stress --check $(WORK)/batch_golden.bin
 

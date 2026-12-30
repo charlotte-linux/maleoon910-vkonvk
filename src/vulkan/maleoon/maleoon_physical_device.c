@@ -7,6 +7,7 @@
 #include <sys/sysmacros.h>
 
 #include "maleoon_private.h"
+#include "maleoon_spirv.h"
 #include "maleoon_entrypoints.h"
 #include "maleoon_trampolines.h"
 #include "vk_common_entrypoints.h"
@@ -25,6 +26,15 @@ const struct vk_device_extension_table maleoon_emulated_device_extensions = {
    .KHR_maintenance5 = true,
    .KHR_copy_commands2 = true,
    .EXT_provoking_vertex = true,
+   .EXT_custom_border_color = true,
+   .EXT_line_rasterization = true,
+   .EXT_depth_clip_enable = true,
+   .EXT_primitive_topology_list_restart = true,
+   .EXT_vertex_attribute_divisor = true,
+   .KHR_vertex_attribute_divisor = true,
+   .EXT_transform_feedback = true,
+   .KHR_dynamic_rendering_local_read = true,
+   .EXT_image_robustness = true,
 };
 
 /* Vendor extensions intentionally hidden (broken or unsupported under Zink/WSI) */
@@ -38,20 +48,9 @@ const struct vk_device_extension_table maleoon_filtered_device_extensions = {
 static bool
 enable_gs_feature(const struct maleoon_physical_device *pdev)
 {
+   (void)pdev;
    const char *dis = getenv("MALEOON_DISABLE_GS");
-   if (dis && dis[0] && dis[0] != '0')
-      return false;
-
-   /* BiSheng's GS frontend crashes on Zink's bare BuiltIn Position array
-    * (without a gl_PerVertex Block wrapper, e.g. GL_QUADS lowering). Hide GS
-    * from Mesa Zink in Phase 1 (until Phase 2 SPIRV-Tools wrapping) while
-    * keeping full native GS enabled for Vulkan apps (test_vk_gs_large, etc.). */
-   const char *eng = pdev->instance->vk.app_info.engine_name;
-   if (eng && strcmp(eng, "mesa zink") == 0) {
-      const char *en = getenv("MALEOON_ENABLE_ZINK_GS");
-      return (en && en[0] && en[0] != '0');
-   }
-   return true;
+   return !(dis && dis[0] && dis[0] != '0');
 }
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -202,10 +201,29 @@ maleoon_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
 }
 
 static void
-maleoon_patch_properties(VkPhysicalDeviceProperties *props)
+maleoon_patch_properties(const struct maleoon_physical_device *pdev,
+                         VkPhysicalDeviceProperties *props)
 {
+   (void)pdev;
    snprintf(props->deviceName, sizeof(props->deviceName),
             "Maleoon 910 (vkonvk)");
+   /* Reserve 1 descriptor set (set 5) for TBDR subpassInput and 16 bytes
+    * of push constants [240..255] for VS-BDA divisor/XFB aux metadata. */
+   if (props->limits.maxBoundDescriptorSets > MALEOON_APP_MAX_BOUND_SETS)
+      props->limits.maxBoundDescriptorSets = MALEOON_APP_MAX_BOUND_SETS;
+   if (props->limits.maxPushConstantsSize > MALEOON_APP_MAX_PUSH_CONST_SIZE)
+      props->limits.maxPushConstantsSize = MALEOON_APP_MAX_PUSH_CONST_SIZE;
+   /* TBDR subpassInput dualSrcBlend supports attachment 0 */
+   if (props->limits.maxFragmentDualSrcAttachments < 1)
+      props->limits.maxFragmentDualSrcAttachments = 1;
+   /* Hardware empirically verified 1024/1024 invocations in 1024x1, 1x1024, and 32x32
+    * compute workgroups (unlocks ARB_compute_shader & OpenGL ES 3.2 in Mesa Zink). */
+   if (props->limits.maxComputeWorkGroupInvocations < 1024)
+      props->limits.maxComputeWorkGroupInvocations = 1024;
+   if (props->limits.maxComputeWorkGroupSize[0] < 1024)
+      props->limits.maxComputeWorkGroupSize[0] = 1024;
+   if (props->limits.maxComputeWorkGroupSize[1] < 1024)
+      props->limits.maxComputeWorkGroupSize[1] = 1024;
 }
 
 static void
@@ -267,6 +285,46 @@ maleoon_fill_extra_props(VkBaseOutStructure *pNext)
          pv->transformFeedbackPreservesTriangleFanProvokingVertex = VK_FALSE;
          break;
       }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT: {
+         VkPhysicalDeviceCustomBorderColorPropertiesEXT *cb =
+            (VkPhysicalDeviceCustomBorderColorPropertiesEXT *)n;
+         cb->maxCustomBorderColorSamplers = 4096;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_EXT: {
+         VkPhysicalDeviceLineRasterizationPropertiesEXT *lr =
+            (VkPhysicalDeviceLineRasterizationPropertiesEXT *)n;
+         lr->lineSubPixelPrecisionBits = 4;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
+         VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *vd =
+            (VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *)n;
+         vd->maxVertexAttribDivisor = 0xffffffffu;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR: {
+         VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR *vd =
+            (VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR *)n;
+         vd->maxVertexAttribDivisor = 0xffffffffu;
+         vd->supportsNonZeroFirstInstance = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT: {
+         VkPhysicalDeviceTransformFeedbackPropertiesEXT *tf =
+            (VkPhysicalDeviceTransformFeedbackPropertiesEXT *)n;
+         tf->maxTransformFeedbackStreams = 1;
+         tf->maxTransformFeedbackBuffers = MALEOON_MAX_XFB_BUFS;
+         tf->maxTransformFeedbackBufferSize = 1ULL << 30;
+         tf->maxTransformFeedbackStreamDataSize = 512;
+         tf->maxTransformFeedbackBufferDataSize = 512;
+         tf->maxTransformFeedbackBufferDataStride = 512;
+         tf->transformFeedbackQueries = VK_TRUE;
+         tf->transformFeedbackStreamsLinesTriangles = VK_TRUE;
+         tf->transformFeedbackRasterizationStreamSelect = VK_FALSE;
+         tf->transformFeedbackDraw = VK_FALSE;
+         break;
+      }
       default:
          break;
       }
@@ -278,8 +336,12 @@ maleoon_fill_extra_features(const struct maleoon_physical_device *pdev,
                             VkPhysicalDeviceFeatures *core,
                             VkBaseOutStructure *pNext)
 {
-   if (core && !enable_gs_feature(pdev))
-      core->geometryShader = VK_FALSE;
+   if (core) {
+      if (!enable_gs_feature(pdev))
+         core->geometryShader = VK_FALSE;
+      core->dualSrcBlend = VK_TRUE;
+      core->logicOp = VK_TRUE;
+   }
 
    for (VkBaseOutStructure *n = pNext; n; n = n->pNext) {
       switch (n->sType) {
@@ -316,6 +378,63 @@ maleoon_fill_extra_features(const struct maleoon_physical_device *pdev,
          pv->transformFeedbackPreservesProvokingVertex = VK_FALSE;
          break;
       }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT: {
+         VkPhysicalDeviceCustomBorderColorFeaturesEXT *cb =
+            (VkPhysicalDeviceCustomBorderColorFeaturesEXT *)n;
+         cb->customBorderColors = VK_TRUE;
+         cb->customBorderColorWithoutFormat = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT: {
+         VkPhysicalDeviceLineRasterizationFeaturesEXT *lr =
+            (VkPhysicalDeviceLineRasterizationFeaturesEXT *)n;
+         lr->rectangularLines = VK_TRUE;
+         lr->bresenhamLines = VK_TRUE;
+         lr->smoothLines = VK_FALSE;
+         lr->stippledRectangularLines = VK_FALSE;
+         lr->stippledBresenhamLines = VK_FALSE;
+         lr->stippledSmoothLines = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: {
+         VkPhysicalDeviceDepthClipEnableFeaturesEXT *dc =
+            (VkPhysicalDeviceDepthClipEnableFeaturesEXT *)n;
+         dc->depthClipEnable = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT: {
+         VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT *lr =
+            (VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT *)n;
+         lr->primitiveTopologyListRestart = VK_TRUE;
+         lr->primitiveTopologyPatchListRestart = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
+         VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *vd =
+            (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *)n;
+         vd->vertexAttributeInstanceRateDivisor = VK_TRUE;
+         vd->vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT: {
+         VkPhysicalDeviceTransformFeedbackFeaturesEXT *tf =
+            (VkPhysicalDeviceTransformFeedbackFeaturesEXT *)n;
+         tf->transformFeedback = VK_TRUE;
+         tf->geometryStreams = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES: {
+         VkPhysicalDeviceDynamicRenderingLocalReadFeatures *lr =
+            (VkPhysicalDeviceDynamicRenderingLocalReadFeatures *)n;
+         lr->dynamicRenderingLocalRead = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
+         VkPhysicalDeviceImageRobustnessFeatures *ir =
+            (VkPhysicalDeviceImageRobustnessFeatures *)n;
+         ir->robustImageAccess = VK_TRUE;
+         break;
+      }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
          VkPhysicalDeviceVulkan12Features *f12 =
             (VkPhysicalDeviceVulkan12Features *)n;
@@ -344,7 +463,7 @@ maleoon_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
 {
    VK_FROM_HANDLE(maleoon_physical_device, pdev, physicalDevice);
    pdev->dispatch_table.GetPhysicalDeviceProperties(pdev->dispatch_handle, pProperties);
-   maleoon_patch_properties(pProperties);
+   maleoon_patch_properties(pdev, pProperties);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -358,7 +477,7 @@ maleoon_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
       pdev->dispatch_table.GetPhysicalDeviceProperties(pdev->dispatch_handle,
                                                        &pProperties->properties);
    }
-   maleoon_patch_properties(&pProperties->properties);
+   maleoon_patch_properties(pdev, &pProperties->properties);
    maleoon_fill_extra_props(pProperties->pNext);
 }
 
@@ -388,13 +507,11 @@ maleoon_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
 static void
 fixup_fmt_props(VkFormat fmt, VkFormatProperties *fp)
 {
-   /* Prevent GBM/Wayland compositors from picking 10-bit scanout formats that
-    * hisi-dpu does not scan out, while keeping bufferFeatures intact for GL 3.3 VBOs. */
-   if (fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
-       fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
-      fp->linearTilingFeatures = 0;
-      fp->optimalTilingFeatures = 0;
-   }
+   /* Preserve native linear/optimal/buffer format properties for all formats
+    * (including 10-bit A2R10G10B10 / A2B10G10R10 required by GLES 3.0+ and
+    * Wayland WSI DRM_FORMAT_MOD_LINEAR swapchain negotiation). */
+   (void)fmt;
+   (void)fp;
 }
 
 static void

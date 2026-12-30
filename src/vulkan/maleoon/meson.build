@@ -52,6 +52,7 @@ maleoon_files = files(
   'maleoon_physical_device.c',
   'maleoon_device.c',
   'maleoon_render_pass.c',
+  'maleoon_spirv.c',
 )
 
 libvulkan_maleoon910 = shared_library(

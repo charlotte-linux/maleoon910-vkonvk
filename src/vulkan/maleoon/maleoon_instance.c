@@ -91,7 +91,7 @@ maleoon_vendor_init(void)
    const char *path = resolve_vendor_hvgr_path(path_buf, sizeof(path_buf));
    MLOG("Loading vendor backend: %s", path);
 
-   g_vendor_lib = dlopen(path, RTLD_LOCAL | RTLD_DEEPBIND | RTLD_NOW);
+   g_vendor_lib = dlopen(path, RTLD_LOCAL | RTLD_DEEPBIND | RTLD_NOW | RTLD_NODELETE);
    if (!g_vendor_lib) {
       mesa_loge("maleoon-vkonvk: dlopen(%s) failed: %s", path, dlerror());
       simple_mtx_unlock(&g_vendor_lock);
