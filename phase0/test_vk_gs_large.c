@@ -196,7 +196,7 @@ static void build_gs(SpvBuf *b, int point_to_quad) {
 	spv_push(b, v_in); spv_push(b, v_out); spv_push(b, v_col);
 
 	/* Execution modes */
-	spv_op(b, 16, 3); spv_push(b, id_main); spv_push(b, point_to_quad ? 19 : 21); /* InputPoints / Triangles */
+	spv_op(b, 16, 3); spv_push(b, id_main); spv_push(b, point_to_quad ? 19 : 22); /* InputPoints / Triangles */
 	spv_op(b, 16, 4); spv_push(b, id_main); spv_push(b, 0); spv_push(b, 1);      /* Invocations 1 */
 	spv_op(b, 16, 3); spv_push(b, id_main); spv_push(b, 29);                     /* OutputTriangleStrip */
 	spv_op(b, 16, 4); spv_push(b, id_main); spv_push(b, 26); spv_push(b, point_to_quad ? 4 : 3); /* OutputVertices */

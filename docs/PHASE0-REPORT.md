@@ -102,7 +102,25 @@
 
 ---
 
-## 3. Phase 0 门控裁决与 Phase 1 准备事项
+## 3. Phase 0.5 补充硬件探测（Tessellation + VS-BDA 读写实测）
+
+为落实路线 A 精简架构（彻底砍掉 `libpoly` 与 `NIR -> SPIR-V`），通过 [test_vk_tess_vsstore.c](../phase0/test_vk_tess_vsstore.c) 在 Lavapipe（规范金标准）与 Maleoon 910 硬件上完成了 4 项关键验证（同样先经 Lavapipe 4/4 通过再上真机，全程零崩溃）：
+
+| 测试用例 | 探测目的 | Lavapipe 参考结果 | Maleoon 910 (`OPT=2`) | Maleoon 910 (`OPT=1 FS P8`) | 结论 |
+|---|---|---|---|---|---|
+| `tess_tri_subdiv` | 原生 `VS -> TCS -> TES -> FS` 曲面细分（`TessLevel=4.0`，输出重心坐标颜色） | `px=(126,65,65,255)` | `47.6 ms`, `px=(126,65,65,255)` | `42.3 ms`, `px=(126,65,65,255)` | **PASS（逐位一致）** |
+| `vs_bda_load` | VS 内经 PushConstant 传 `PhysicalStorageBuffer`（BDA）零 VBO 拉取顶点（**无需 `Int64`**） | `px=(126,65,65,255)` | `26.9 ms`, `px=(126,65,65,255)` | `20.7 ms`, `px=(126,65,65,255)` | **PASS（逐位一致）** |
+| `vs_bda_store` | 在 `vertexPipelineStoresAndAtomics = FALSE` 下，VS 经 BDA 直写内存 | `[0x12340000, 0x12340001, 0x12340002]` | `23.1 ms`, `[0x12340000, 0x12340001, 0x12340002]` | `17.3 ms`, `[0x12340000, 0x12340001, 0x12340002]` | **PASS（精确写出）** |
+| `vs_ssbo_store` | 在 `vertexPipelineStoresAndAtomics = FALSE` 下，VS 经经典 SSBO 直写内存 | `[0x56780000, 0x56780001, 0x56780002]` | `26.4 ms`, `[0x56780000, 0x56780001, 0x56780002]` | `21.3 ms`, `[0x56780000, 0x56780001, 0x56780002]` | **PASS（精确写出）** |
+
+**对 Phase 1–2 架构的决定性拍板**：
+1. **彻底砍掉 `libpoly` 与 `mesa_clc`**：原厂硬件 `geometryShader`（Phase 0 2/2 PASS）与 `tessellationShader`（Phase 0.5 1/1 PASS）均实机位级精确工作、零崩溃。
+2. **`VK_EXT_vertex_attribute_divisor` 路径实锤**：通过 PushConstant 传递 BDA 指针在 VS 中直接拉取顶点，**不需要 `shaderInt64`，不额外占用 Descriptor Set**（规避 `maxBoundDescriptorSets = 6` 限制）。
+3. **`VK_EXT_transform_feedback` 最简路径实锤**：尽管 `libhvgr.so` 声明 `vertexPipelineStoresAndAtomics = FALSE`，Maleoon 910 硬件与 BiSheng 编译器均原生支持 VS 经 BDA（`PhysicalStorageBuffer`）直写主机可见内存！Phase 2 只需约 ~300 行 `SPIRV-Tools` VS-BDA 输出改写即可落地 XFB，**完全无需额外 Compute 旁路**。
+
+---
+
+## 4. Phase 0 / 0.5 门控裁决与 Phase 1 准备事项
 
 | 门控项 | 目标标准 | 实测结果 | 结论 |
 |---|---|---|---|

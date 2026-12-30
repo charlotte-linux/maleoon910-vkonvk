@@ -2,12 +2,12 @@
 
 面向海思麒麟 9000C（Maleoon 910 / `hvgr_v200`）的 Mesa Vulkan-on-Vulkan 分层驱动研发仓库。
 
-目标是在零硬件逆向的前提下，基于 Mesa 26.x 公共运行时（`src/vulkan/runtime`、`vk_wsi`、`vk_meta`、`NIR`、`libpoly`）构建单文件 Vulkan 1.3+ ICD，后端隔离调用原厂 `libhvgr.so` Vulkan 1.2 核心子集并精准驯服 `libbishenggpucompiler_v200.so.15`，从而让上游原版 **Mesa Zink**（OpenGL 4.3–4.6 + OpenGL ES 3.2）以及原生 Vulkan 生态稳定运行在标准 Linux 桌面上。
+目标是在零硬件逆向的前提下，采用 **路线 A（基于 Mesa 26.3 `src/vulkan/wrapper` 改制单文件 Vulkan 1.3 ICD，零 LLVM / 零 `mesa_clc`）**，通过上游 `vk_wsi` 解锁 Kopper，后端隔离调用原厂 `libhvgr.so` Vulkan 1.2 核心子集并精准驯服 `libbishenggpucompiler_v200.so.15`，按需使用 `SPIRV-Tools` 定向补齐缺失扩展，从而让上游原版 **Mesa Zink**（OpenGL ES 3.2 + 桌面 OpenGL 3.3 Core）及原生 Vulkan 生态稳定运行在标准 Linux 桌面上。
 
 ## 目录结构
 
-- `phase0/`：Phase 0 生死门控实验（`cmpbe` 编译器选项拦截垫片、Vulkan ICD 隔离垫片、Phase 0 Zink 桥接层、隐藏扩展探测、varying 归零复现、100 组批量回归、直连 Vulkan GS 与 80k-word 超大着色器压测）
-- `docs/`：各阶段实验报告与门控结论（见 [PHASE0-REPORT.md](docs/PHASE0-REPORT.md)）
+- `phase0/`：Phase 0 / 0.5 硬件门控与能力探测（`cmpbe` 编译器选项拦截垫片、Vulkan ICD 隔离垫片、Phase 0 Zink 桥接层、隐藏扩展探测、varying 归零复现、100 组批量回归、直连 Vulkan GS / Tess / VS-BDA 读写与 80k-word 超大着色器压测）
+- `docs/`：路线图与各阶段实测报告（见 [ROADMAP.md](docs/ROADMAP.md)、[PHASE0-REPORT.md](docs/PHASE0-REPORT.md)）
 - `scripts/`：隔离副本准备脚本（`setup_phase0_work.py`）与一键运行脚本（`run_zink_phase0.sh`）
 
 ## Phase 0 快速复现

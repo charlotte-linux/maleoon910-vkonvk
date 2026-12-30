@@ -14,6 +14,7 @@ TESTS   := $(BIN)/probe_hidden_exts \
            $(BIN)/test_shader_suite \
            $(BIN)/test_gs_probe \
            $(BIN)/test_vk_gs_large \
+           $(BIN)/test_vk_tess_vsstore \
            $(BIN)/test_batch_stress
 
 .PHONY: all work phase0 test test-quick clean
@@ -51,6 +52,9 @@ $(BIN)/test_gs_probe: phase0/test_gs_probe.c | $(BIN)
 $(BIN)/test_vk_gs_large: phase0/test_vk_gs_large.c | $(BIN)
 	$(CC) $(CFLAGS) $< -o $@ -ldl -lm
 
+$(BIN)/test_vk_tess_vsstore: phase0/test_vk_tess_vsstore.c | $(BIN)
+	$(CC) $(CFLAGS) $< -o $@ -ldl -lm
+
 $(BIN)/test_batch_stress: phase0/test_batch_stress.c | $(BIN)
 	$(CC) $(CFLAGS) $< -o $@ -ldl -lm
 
@@ -66,11 +70,16 @@ test-quick: phase0
 	./scripts/run_zink_phase0.sh ./$(BIN)/test_shader_suite --check $(WORK)/suite_golden.bin
 	@echo "=== [3/4] Desktop GL 2.1 Primitive Probe ==="
 	./scripts/run_zink_phase0.sh ./$(BIN)/test_gs_probe
-	@echo "=== [4/4] Direct Vulkan 1.2 GS + 80k-word Large FS Stress ==="
+	@echo "=== [4/5] Direct Vulkan 1.2 GS + 80k-word Large FS Stress ==="
 	LD_LIBRARY_PATH="$(CURDIR)/$(WORK):/usr/lib64/maleoon910" \
 	VK_DRIVER_FILES="$(CURDIR)/$(WORK)/maleoon_phase0_icd.json" \
 	CMPBE_SHIM_PASS_FILTER=8 CMPBE_SHIM_OPT_IDX=0 CMPBE_SHIM_OVERRIDES="OPTIMIZATION_LEVEL=1" \
 	./$(BIN)/test_vk_gs_large
+	@echo "=== [5/5] Phase 0.5 Tessellation + VS-BDA Load/Store Probe ==="
+	LD_LIBRARY_PATH="$(CURDIR)/$(WORK):/usr/lib64/maleoon910" \
+	VK_DRIVER_FILES="$(CURDIR)/$(WORK)/maleoon_phase0_icd.json" \
+	CMPBE_SHIM_PASS_FILTER=8 CMPBE_SHIM_OPT_IDX=0 CMPBE_SHIM_OVERRIDES="OPTIMIZATION_LEVEL=1" \
+	./$(BIN)/test_vk_tess_vsstore
 
 test: test-quick
 	@echo "=== [5/5] 100-Shader Batch Stress Suite vs llvmpipe Golden ==="
