@@ -1,0 +1,121 @@
+#version 450
+/*
+ * Copyright © 2026 charlotte-linux / maleoon910-vkonvk contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * GPU Compute decoder for BC4_UNORM, BC4_SNORM, BC5_UNORM, BC5_SNORM.
+ * Compiled 4 times with -DBC_FMT=0 (BC4_UNORM/r8), 1 (BC4_SNORM/r8_snorm),
+ * 2 (BC5_UNORM/rg8), 3 (BC5_SNORM/rg8_snorm).
+ */
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcBuf {
+   uint data[];
+};
+
+#if BC_FMT == 0
+layout(set = 0, binding = 0, r8) writeonly uniform image2DArray dstImg;
+#elif BC_FMT == 1
+layout(set = 0, binding = 0, r8_snorm) writeonly uniform image2DArray dstImg;
+#elif BC_FMT == 2
+layout(set = 0, binding = 0, rg8) writeonly uniform image2DArray dstImg;
+#else
+layout(set = 0, binding = 0, rg8_snorm) writeonly uniform image2DArray dstImg;
+#endif
+
+layout(push_constant) uniform PC {
+   uvec2 src_bda;
+   uint  src_word_off;
+   uint  row_blocks;
+   uint  slice_blocks;
+   uint  dst_x;
+   uint  dst_y;
+   uint  dst_z;
+   uint  width;
+   uint  height;
+   uint  mode;
+   uint  pad;
+} pc;
+
+uint extract_u64_bits(uint lo, uint hi, uint bit_off, uint n_bits) {
+   uint mask = (1u << n_bits) - 1u;
+   if (bit_off < 32u) {
+      uint v = lo >> bit_off;
+      if (bit_off + n_bits > 32u)
+         v |= hi << (32u - bit_off);
+      return v & mask;
+   }
+   return (hi >> (bit_off - 32u)) & mask;
+}
+
+float decode_unorm(uint lo, uint hi, uint texel) {
+   float e0 = float(lo & 0xFFu);
+   float e1 = float((lo >> 8u) & 0xFFu);
+   uint idx = extract_u64_bits(lo, hi, 16u + texel * 3u, 3u);
+   float v;
+   if (idx == 0u)      v = e0;
+   else if (idx == 1u) v = e1;
+   else if (e0 > e1)   v = ((8.0 - float(idx)) * e0 + (float(idx) - 1.0) * e1) / 7.0;
+   else if (idx == 6u) v = 0.0;
+   else if (idx == 7u) v = 255.0;
+   else                v = ((6.0 - float(idx)) * e0 + (float(idx) - 1.0) * e1) / 5.0;
+   return clamp(v / 255.0, 0.0, 1.0);
+}
+
+float decode_snorm(uint lo, uint hi, uint texel) {
+   int s0 = bitfieldExtract(int(lo), 0, 8);
+   int s1 = bitfieldExtract(int(lo), 8, 8);
+   if (s0 == -128) s0 = -127;
+   if (s1 == -128) s1 = -127;
+   float e0 = float(s0);
+   float e1 = float(s1);
+   uint idx = extract_u64_bits(lo, hi, 16u + texel * 3u, 3u);
+   float v;
+   if (idx == 0u)      v = e0;
+   else if (idx == 1u) v = e1;
+   else if (s0 > s1)   v = ((8.0 - float(idx)) * e0 + (float(idx) - 1.0) * e1) / 7.0;
+   else if (idx == 6u) v = -127.0;
+   else if (idx == 7u) v = 127.0;
+   else                v = ((6.0 - float(idx)) * e0 + (float(idx) - 1.0) * e1) / 5.0;
+   return clamp(v / 127.0, -1.0, 1.0);
+}
+
+void main() {
+   uint gx = gl_GlobalInvocationID.x;
+   uint gy = gl_GlobalInvocationID.y;
+   uint gz = gl_GlobalInvocationID.z;
+   if (gx >= pc.width || gy >= pc.height)
+      return;
+
+   uint bx = gx >> 2u;
+   uint by = gy >> 2u;
+   uint texel = (gx & 3u) | ((gy & 3u) << 2u);
+   uint blk = gz * pc.slice_blocks + by * pc.row_blocks + bx;
+   SrcBuf sb = SrcBuf(pc.src_bda);
+
+#if BC_FMT == 0
+   uint woff = pc.src_word_off + blk * 2u;
+   float r = decode_unorm(sb.data[woff], sb.data[woff + 1u], texel);
+   vec4 out_col = vec4(r, 0.0, 0.0, 1.0);
+#elif BC_FMT == 1
+   uint woff = pc.src_word_off + blk * 2u;
+   float r = decode_snorm(sb.data[woff], sb.data[woff + 1u], texel);
+   vec4 out_col = vec4(r, 0.0, 0.0, 1.0);
+#elif BC_FMT == 2
+   uint woff = pc.src_word_off + blk * 4u;
+   float r = decode_unorm(sb.data[woff + 0u], sb.data[woff + 1u], texel);
+   float g = decode_unorm(sb.data[woff + 2u], sb.data[woff + 3u], texel);
+   vec4 out_col = vec4(r, g, 0.0, 1.0);
+#else
+   uint woff = pc.src_word_off + blk * 4u;
+   float r = decode_snorm(sb.data[woff + 0u], sb.data[woff + 1u], texel);
+   float g = decode_snorm(sb.data[woff + 2u], sb.data[woff + 3u], texel);
+   vec4 out_col = vec4(r, g, 0.0, 1.0);
+#endif
+
+   imageStore(dstImg, ivec3(int(pc.dst_x + gx), int(pc.dst_y + gy), int(pc.dst_z + gz)), out_col);
+}

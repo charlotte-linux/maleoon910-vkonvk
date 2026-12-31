@@ -102,6 +102,9 @@ enum {
    SpvOpLabel                  = 248,
    SpvOpBranch                 = 249,
    SpvOpBranchConditional      = 250,
+   SpvOpKill                   = 252,
+   SpvOpDemoteToHelperInvoc    = 238,
+   SpvOpTerminateInvocation    = 4416,
    SpvOpReturn                 = 253,
    SpvOpNoLine                 = 317,
    SpvOpModuleProcessed        = 330,
@@ -1187,8 +1190,21 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
       i += wc;
    }
    bool strip_cs_ssbo_cap = is_compute && has_ssbo_dyn_cap;
+   bool need_spv14_lower = (nwords >= 5 && words[1] > 0x00010400u);
+   if (!need_spv14_lower) {
+      for (size_t i = 5; i < nwords; ) {
+         uint32_t wc = words[i] >> 16;
+         uint32_t op = words[i] & 0xffffu;
+         if (wc == 0 || i + wc > nwords) break;
+         if (op == SpvOpTerminateInvocation || op == SpvOpDemoteToHelperInvoc) {
+            need_spv14_lower = true;
+            break;
+         }
+         i += wc;
+      }
+   }
 
-   if (!strip_dual_fallback && !need_pv && !strip_cs_ssbo_cap && !has_opname)
+   if (!strip_dual_fallback && !need_pv && !strip_cs_ssbo_cap && !has_opname && !need_spv14_lower)
       return true;
 
    struct spv_mod m;
@@ -1196,6 +1212,41 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
       return false;
 
    bool changed = false;
+
+   /* Lower SPIR-V 1.5/1.6 (emitted under Vulkan 1.3) to SPIR-V 1.4 for BiSheng:
+    * rewrite OpTerminateInvocation / OpDemoteToHelperInvocation -> OpKill and
+    * drop SPIR-V 1.6-only extensions that BiSheng's LLVM backend cannot select. */
+   if (need_spv14_lower) {
+      if (m.header[1] > 0x00010400u) {
+         m.header[1] = 0x00010400u;
+         changed = true;
+      }
+      struct spv_buf ne = {0};
+      for (size_t i = 0; i < m.exts.len; ) {
+         uint32_t wc = m.exts.w[i] >> 16;
+         const char *s = (wc >= 2) ? (const char *)&m.exts.w[i + 1] : "";
+         if (strcmp(s, "SPV_KHR_terminate_invocation") == 0 ||
+             strcmp(s, "SPV_EXT_demote_to_helper_invocation") == 0 ||
+             strcmp(s, "SPV_KHR_non_semantic_info") == 0) {
+            changed = true;
+         } else {
+            sb_append(&ne, &m.exts.w[i], wc);
+         }
+         i += wc ? wc : 1;
+      }
+      sb_free(&m.exts);
+      m.exts = ne;
+
+      for (size_t i = 0; i < m.funcs.len; ) {
+         uint32_t wc = m.funcs.w[i] >> 16;
+         uint32_t op = m.funcs.w[i] & 0xffffu;
+         if ((op == SpvOpTerminateInvocation || op == SpvOpDemoteToHelperInvoc) && wc == 1) {
+            m.funcs.w[i] = (1u << 16) | SpvOpKill;
+            changed = true;
+         }
+         i += wc ? wc : 1;
+      }
+   }
 
    /* BiSheng's SPIR-V frontend keys internal symbols by OpName string rather than
     * SPIR-V ID, causing silent aliasing/corruption whenever Mesa NIR emits duplicate

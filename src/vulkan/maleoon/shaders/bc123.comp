@@ -1,0 +1,132 @@
+#version 450
+/*
+ * Copyright © 2026 charlotte-linux / maleoon910-vkonvk contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * GPU Compute decoder for BC1_RGB, BC1_RGBA, BC2, and BC3 (UNORM & SRGB).
+ * mode: 0 = BC1_RGB, 1 = BC1_RGBA, 2 = BC2, 3 = BC3
+ */
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcBuf {
+   uint data[];
+};
+
+layout(set = 0, binding = 0, rgba8) writeonly uniform image2DArray dstImg;
+
+layout(push_constant) uniform PC {
+   uvec2 src_bda;
+   uint  src_word_off;
+   uint  row_blocks;
+   uint  slice_blocks;
+   uint  dst_x;
+   uint  dst_y;
+   uint  dst_z;
+   uint  width;
+   uint  height;
+   uint  mode;
+   uint  pad;
+} pc;
+
+uvec3 unpack_rgb565(uint c) {
+   uint r = (c >> 11u) & 31u;
+   uint g = (c >> 5u)  & 63u;
+   uint b = c & 31u;
+   return uvec3((r << 3u) | (r >> 2u),
+                (g << 2u) | (g >> 4u),
+                (b << 3u) | (b >> 2u));
+}
+
+uint extract_u64_bits(uint lo, uint hi, uint bit_off, uint n_bits) {
+   uint mask = (1u << n_bits) - 1u;
+   if (bit_off < 32u) {
+      uint v = lo >> bit_off;
+      if (bit_off + n_bits > 32u)
+         v |= hi << (32u - bit_off);
+      return v & mask;
+   }
+   return (hi >> (bit_off - 32u)) & mask;
+}
+
+uint decode_bc4_alpha_u8(uint lo, uint hi, uint texel) {
+   uint a0 = lo & 0xFFu;
+   uint a1 = (lo >> 8u) & 0xFFu;
+   uint idx = extract_u64_bits(lo, hi, 16u + texel * 3u, 3u);
+   if (idx == 0u) return a0;
+   if (idx == 1u) return a1;
+   if (a0 > a1) {
+      return ((8u - idx) * a0 + (idx - 1u) * a1 + 3u) / 7u;
+   } else {
+      if (idx == 6u) return 0u;
+      if (idx == 7u) return 255u;
+      return ((6u - idx) * a0 + (idx - 1u) * a1 + 2u) / 5u;
+   }
+}
+
+void main() {
+   uint gx = gl_GlobalInvocationID.x;
+   uint gy = gl_GlobalInvocationID.y;
+   uint gz = gl_GlobalInvocationID.z;
+   if (gx >= pc.width || gy >= pc.height)
+      return;
+
+   uint bx = gx >> 2u;
+   uint by = gy >> 2u;
+   uint texel = (gx & 3u) | ((gy & 3u) << 2u);
+   uint blk = gz * pc.slice_blocks + by * pc.row_blocks + bx;
+   SrcBuf sb = SrcBuf(pc.src_bda);
+
+   uint cw0, cw1;
+   uint alpha = 255u;
+   bool force_4color = (pc.mode >= 2u);
+
+   if (pc.mode <= 1u) {
+      /* BC1: 8 bytes (2 words) per block */
+      uint woff = pc.src_word_off + blk * 2u;
+      cw0 = sb.data[woff + 0u];
+      cw1 = sb.data[woff + 1u];
+   } else {
+      /* BC2 / BC3: 16 bytes (4 words) per block */
+      uint woff = pc.src_word_off + blk * 4u;
+      uint aw0 = sb.data[woff + 0u];
+      uint aw1 = sb.data[woff + 1u];
+      cw0 = sb.data[woff + 2u];
+      cw1 = sb.data[woff + 3u];
+      if (pc.mode == 2u) {
+         uint a4 = extract_u64_bits(aw0, aw1, texel * 4u, 4u);
+         alpha = (a4 << 4u) | a4;
+      } else {
+         alpha = decode_bc4_alpha_u8(aw0, aw1, texel);
+      }
+   }
+
+   uint c0_raw = cw0 & 0xFFFFu;
+   uint c1_raw = cw0 >> 16u;
+   uvec3 c0 = unpack_rgb565(c0_raw);
+   uvec3 c1 = unpack_rgb565(c1_raw);
+   uint code = (cw1 >> (texel * 2u)) & 3u;
+
+   uvec3 rgb;
+   if (force_4color || c0_raw > c1_raw) {
+      if (code == 0u)      rgb = c0;
+      else if (code == 1u) rgb = c1;
+      else if (code == 2u) rgb = (2u * c0 + c1 + 1u) / 3u;
+      else                 rgb = (c0 + 2u * c1 + 1u) / 3u;
+   } else {
+      if (code == 0u)      rgb = c0;
+      else if (code == 1u) rgb = c1;
+      else if (code == 2u) rgb = (c0 + c1) >> 1u;
+      else {
+         rgb = uvec3(0u);
+         if (pc.mode == 1u)
+            alpha = 0u;
+      }
+   }
+
+   vec4 out_col = vec4(vec3(rgb) / 255.0, float(alpha) / 255.0);
+   imageStore(dstImg, ivec3(int(pc.dst_x + gx), int(pc.dst_y + gy), int(pc.dst_z + gz)), out_col);
+}

@@ -35,6 +35,16 @@ const struct vk_device_extension_table maleoon_emulated_device_extensions = {
    .EXT_transform_feedback = true,
    .KHR_dynamic_rendering_local_read = true,
    .EXT_image_robustness = true,
+   .EXT_extended_dynamic_state = true,
+   .EXT_extended_dynamic_state2 = true,
+   .EXT_private_data = true,
+   .KHR_format_feature_flags2 = true,
+   .EXT_pipeline_creation_cache_control = true,
+   .EXT_pipeline_creation_feedback = true,
+   .EXT_subgroup_size_control = true,
+   .EXT_texel_buffer_alignment = true,
+   .EXT_tooling_info = true,
+   .KHR_shader_non_semantic_info = true,
 };
 
 /* Vendor extensions intentionally hidden (broken or unsupported under Zink/WSI) */
@@ -151,7 +161,9 @@ maleoon_enumerate_physical_devices(struct vk_instance *_instance)
 
       VkPhysicalDeviceProperties props = {0};
       pdev->dispatch_table.GetPhysicalDeviceProperties(pdev->dispatch_handle, &props);
-      pdev->api_version = props.apiVersion ? props.apiVersion : VK_MAKE_API_VERSION(0, 1, 2, 250);
+      pdev->api_version = VK_MAKE_API_VERSION(0, 1, 3, 250);
+      if (props.apiVersion > pdev->api_version)
+         pdev->api_version = props.apiVersion;
       pdev->dispatch_table.GetPhysicalDeviceMemoryProperties(
          pdev->dispatch_handle, &pdev->memory_properties);
 
@@ -204,7 +216,7 @@ static void
 maleoon_patch_properties(const struct maleoon_physical_device *pdev,
                          VkPhysicalDeviceProperties *props)
 {
-   (void)pdev;
+   props->apiVersion = pdev->api_version;
    snprintf(props->deviceName, sizeof(props->deviceName),
             "Maleoon 910 (vkonvk)");
    /* Reserve 1 descriptor set (set 5) for TBDR subpassInput and 16 bytes
@@ -325,6 +337,50 @@ maleoon_fill_extra_props(VkBaseOutStructure *pNext)
          tf->transformFeedbackDraw = VK_FALSE;
          break;
       }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: {
+         VkPhysicalDeviceSubgroupSizeControlProperties *ss =
+            (VkPhysicalDeviceSubgroupSizeControlProperties *)n;
+         if (!ss->minSubgroupSize) ss->minSubgroupSize = 32;
+         if (!ss->maxSubgroupSize) ss->maxSubgroupSize = 64;
+         if (!ss->maxComputeWorkgroupSubgroups) ss->maxComputeWorkgroupSubgroups = 16;
+         if (!ss->requiredSubgroupSizeStages)
+            ss->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES: {
+         VkPhysicalDeviceTexelBufferAlignmentProperties *tb =
+            (VkPhysicalDeviceTexelBufferAlignmentProperties *)n;
+         tb->storageTexelBufferOffsetAlignmentBytes = 16;
+         tb->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+         tb->uniformTexelBufferOffsetAlignmentBytes = 16;
+         tb->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
+         VkPhysicalDeviceVulkan13Properties *p13 =
+            (VkPhysicalDeviceVulkan13Properties *)n;
+         if (!p13->minSubgroupSize) p13->minSubgroupSize = 32;
+         if (!p13->maxSubgroupSize) p13->maxSubgroupSize = 64;
+         if (!p13->maxComputeWorkgroupSubgroups) p13->maxComputeWorkgroupSubgroups = 16;
+         if (!p13->requiredSubgroupSizeStages)
+            p13->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+         if (!p13->maxInlineUniformBlockSize) p13->maxInlineUniformBlockSize = 256;
+         if (!p13->maxPerStageDescriptorInlineUniformBlocks)
+            p13->maxPerStageDescriptorInlineUniformBlocks = 4;
+         if (!p13->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks)
+            p13->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;
+         if (!p13->maxDescriptorSetInlineUniformBlocks)
+            p13->maxDescriptorSetInlineUniformBlocks = 4;
+         if (!p13->maxDescriptorSetUpdateAfterBindInlineUniformBlocks)
+            p13->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4;
+         if (!p13->maxInlineUniformTotalSize) p13->maxInlineUniformTotalSize = 1024;
+         p13->storageTexelBufferOffsetAlignmentBytes = 16;
+         p13->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+         p13->uniformTexelBufferOffsetAlignmentBytes = 16;
+         p13->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+         p13->maxBufferSize = 1ULL << 30;
+         break;
+      }
       default:
          break;
       }
@@ -341,6 +397,7 @@ maleoon_fill_extra_features(const struct maleoon_physical_device *pdev,
          core->geometryShader = VK_FALSE;
       core->dualSrcBlend = VK_TRUE;
       core->logicOp = VK_TRUE;
+      core->textureCompressionBC = VK_TRUE;
    }
 
    for (VkBaseOutStructure *n = pNext; n; n = n->pNext) {
@@ -435,6 +492,59 @@ maleoon_fill_extra_features(const struct maleoon_physical_device *pdev,
          ir->robustImageAccess = VK_TRUE;
          break;
       }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: {
+         VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *eds =
+            (VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)n;
+         eds->extendedDynamicState = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
+         VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *eds2 =
+            (VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *)n;
+         eds2->extendedDynamicState2 = VK_TRUE;
+         eds2->extendedDynamicState2LogicOp = VK_FALSE;
+         eds2->extendedDynamicState2PatchControlPoints = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
+         VkPhysicalDevicePrivateDataFeatures *pd =
+            (VkPhysicalDevicePrivateDataFeatures *)n;
+         pd->privateData = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
+         VkPhysicalDevicePipelineCreationCacheControlFeatures *pcc =
+            (VkPhysicalDevicePipelineCreationCacheControlFeatures *)n;
+         pcc->pipelineCreationCacheControl = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
+         VkPhysicalDeviceSubgroupSizeControlFeatures *ss =
+            (VkPhysicalDeviceSubgroupSizeControlFeatures *)n;
+         ss->subgroupSizeControl = VK_TRUE;
+         ss->computeFullSubgroups = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+         VkPhysicalDeviceVulkan13Features *f13 =
+            (VkPhysicalDeviceVulkan13Features *)n;
+         f13->robustImageAccess = VK_TRUE;
+         f13->inlineUniformBlock = VK_TRUE;
+         f13->descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
+         f13->pipelineCreationCacheControl = VK_TRUE;
+         f13->privateData = VK_TRUE;
+         f13->shaderDemoteToHelperInvocation = VK_FALSE;
+         f13->shaderTerminateInvocation = VK_FALSE;
+         f13->subgroupSizeControl = VK_TRUE;
+         f13->computeFullSubgroups = VK_FALSE;
+         f13->synchronization2 = VK_TRUE;
+         f13->textureCompressionASTC_HDR = VK_TRUE;
+         f13->shaderZeroInitializeWorkgroupMemory = VK_FALSE;
+         f13->dynamicRendering = VK_TRUE;
+         f13->shaderIntegerDotProduct = VK_FALSE;
+         f13->maintenance4 = VK_TRUE;
+         break;
+      }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
          VkPhysicalDeviceVulkan12Features *f12 =
             (VkPhysicalDeviceVulkan12Features *)n;
@@ -505,13 +615,23 @@ maleoon_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
 }
 
 static void
-fixup_fmt_props(VkFormat fmt, VkFormatProperties *fp)
+fixup_fmt_props(const struct maleoon_physical_device *pdev, VkFormat fmt, VkFormatProperties *fp)
 {
-   /* Preserve native linear/optimal/buffer format properties for all formats
-    * (including 10-bit A2R10G10B10 / A2B10G10R10 required by GLES 3.0+ and
-    * Wayland WSI DRM_FORMAT_MOD_LINEAR swapchain negotiation). */
-   (void)fmt;
-   (void)fp;
+   if (maleoon_format_is_bc(fmt)) {
+      VkFormatProperties backing = {0};
+      pdev->dispatch_table.GetPhysicalDeviceFormatProperties(
+         pdev->dispatch_handle, maleoon_bc_backing_format(fmt), &backing);
+      VkFormatFeatureFlags allow =
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+         VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+      fp->linearTilingFeatures = 0;
+      fp->optimalTilingFeatures = backing.optimalTilingFeatures & allow;
+      fp->bufferFeatures = 0;
+   }
 }
 
 static void
@@ -557,7 +677,7 @@ maleoon_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,
    VK_FROM_HANDLE(maleoon_physical_device, pdev, physicalDevice);
    pdev->dispatch_table.GetPhysicalDeviceFormatProperties(
       pdev->dispatch_handle, format, pFormatProperties);
-   fixup_fmt_props(format, pFormatProperties);
+   fixup_fmt_props(pdev, format, pFormatProperties);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -573,8 +693,55 @@ maleoon_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
       pdev->dispatch_table.GetPhysicalDeviceFormatProperties(
          pdev->dispatch_handle, format, &pFormatProperties->formatProperties);
    }
-   fixup_fmt_props(format, &pFormatProperties->formatProperties);
+   fixup_fmt_props(pdev, format, &pFormatProperties->formatProperties);
    fill_drm_mod_props(pFormatProperties);
+
+   /* VK_KHR_format_feature_flags2 (Vulkan 1.3 core) */
+   for (VkBaseOutStructure *n = (VkBaseOutStructure *)pFormatProperties->pNext; n; n = n->pNext) {
+      if (n->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
+         VkFormatProperties3 *fp3 = (VkFormatProperties3 *)n;
+         fp3->linearTilingFeatures = pFormatProperties->formatProperties.linearTilingFeatures;
+         fp3->optimalTilingFeatures = pFormatProperties->formatProperties.optimalTilingFeatures;
+         fp3->bufferFeatures = pFormatProperties->formatProperties.bufferFeatures;
+      }
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_GetPhysicalDeviceToolProperties(VkPhysicalDevice physicalDevice,
+                                        uint32_t *pToolCount,
+                                        VkPhysicalDeviceToolProperties *pToolProperties)
+{
+   (void)physicalDevice;
+   (void)pToolProperties;
+   *pToolCount = 0;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_GetPhysicalDeviceImageFormatProperties(
+   VkPhysicalDevice physicalDevice,
+   VkFormat format,
+   VkImageType type,
+   VkImageTiling tiling,
+   VkImageUsageFlags usage,
+   VkImageCreateFlags flags,
+   VkImageFormatProperties *pImageFormatProperties)
+{
+   VK_FROM_HANDLE(maleoon_physical_device, pdev, physicalDevice);
+   if (maleoon_format_is_bc(format)) {
+      if (tiling != VK_IMAGE_TILING_OPTIMAL)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if (usage & ~(VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      format = maleoon_bc_backing_format(format);
+      flags &= ~(VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                 VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+   }
+   return pdev->dispatch_table.GetPhysicalDeviceImageFormatProperties(
+      pdev->dispatch_handle, format, type, tiling, usage, flags, pImageFormatProperties);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -633,6 +800,18 @@ maleoon_GetPhysicalDeviceImageFormatProperties2(
 
    if (info.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       info.tiling = VK_IMAGE_TILING_LINEAR;
+
+   if (maleoon_format_is_bc(info.format)) {
+      if (info.tiling != VK_IMAGE_TILING_OPTIMAL)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if (info.usage & ~(VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      info.format = maleoon_bc_backing_format(info.format);
+      info.flags &= ~(VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+   }
 
    if (has_ext_mem) {
       ext_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;

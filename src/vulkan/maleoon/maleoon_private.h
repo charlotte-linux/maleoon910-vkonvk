@@ -31,6 +31,7 @@
 
 #include "maleoon_entrypoints.h"
 #include "maleoon_spirv.h"
+#include "maleoon_bc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -165,6 +166,18 @@ struct maleoon_cmd_buffer {
    bool in_render_pass;
    VkImageView active_color_views[MALEOON_MAX_COLOR_ATT];
    uint32_t active_n_color;
+
+   /* Tracked compute bind state (restored after internal BC compute decode) */
+   VkPipeline bound_comp_pipe;
+   VkPipelineLayout bound_comp_layout;
+   VkDescriptorSet bound_comp_ds[1];
+   uint32_t bound_comp_dyn_count[1];
+   uint32_t bound_comp_dyn_off[1][16];
+
+   /* Tracked EDS1/EDS2 dynamic state interacting with XFB */
+   VkPrimitiveTopology dyn_topology;
+   bool has_dyn_topology;
+   VkBool32 dyn_rast_discard;
 };
 
 VK_DEFINE_HANDLE_CASTS(maleoon_cmd_buffer, base, VkCommandBuffer,
@@ -253,6 +266,8 @@ struct maleoon_device {
    VkDeviceMemory dummy_img_mem;
    VkImageView dummy_img_view;
    VkSampler dummy_sampler;
+   VkDeviceMemory dummy_dmabuf_mem;
+   int dummy_dmabuf_fd;
 
    /* Persistently-mapped GPU BDA ring buffer for VS-BDA divisor/XFB aux metadata */
    VkBuffer aux_buf;
@@ -274,7 +289,11 @@ struct maleoon_device {
    struct hash_table_u64 *layout_map;
    struct hash_table_u64 *pipe_map;
    struct hash_table_u64 *qpool_map;
+   struct hash_table_u64 *bc_img_map;
    uint64_t fake_qpool_seq;
+
+   /* GPU Compute BC1–BC7 decoding state */
+   struct maleoon_bc_state bc;
 
    /* Dynamic rendering / image / template side tables */
    struct maleoon_img_meta imgs[MALEOON_MAX_IMGS];

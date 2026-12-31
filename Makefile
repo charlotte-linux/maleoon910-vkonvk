@@ -18,7 +18,8 @@ TESTS   := $(BIN)/probe_hidden_exts \
            $(BIN)/test_vk_gs_large \
            $(BIN)/test_vk_tess_vsstore \
            $(BIN)/test_batch_stress \
-           $(BIN)/test_phase2_features
+           $(BIN)/test_phase2_features \
+           $(BIN)/test_vk_bc
 
 .PHONY: all work phase0 icd test test-quick test-icd test-icd-full clean distclean
 
@@ -64,6 +65,9 @@ $(BIN)/test_batch_stress: phase0/test_batch_stress.c | $(BIN)
 $(BIN)/test_phase2_features: phase0/test_phase2_features.c | $(BIN)
 	$(CC) $(CFLAGS) $< -o $@ -ldl -lm
 
+$(BIN)/test_vk_bc: phase0/test_vk_bc.c | $(BIN)
+	$(CC) $(CFLAGS) $< -o $@ -l:libvulkan.so.1 -lm
+
 work: $(WORK)/libhvgr.so $(WORK)/maleoon_phase0_icd.json $(WORK)/VkLayer_maleoon_zink.json $(SHIMS)
 
 phase0: work $(TESTS)
@@ -83,7 +87,7 @@ icd: work
 	fi
 	ninja -C "$(MBUILD)" -j4 src/vulkan/maleoon/libvulkan_maleoon910.so
 	cp -f "$(MBUILD)/src/vulkan/maleoon/libvulkan_maleoon910.so" "$(WORK)/libvulkan_maleoon910.so"
-	python3 -c 'import json, os; p=os.path.abspath("$(WORK)"); json.dump({"file_format_version":"1.0.0","ICD":{"library_path":p+"/libvulkan_maleoon910.so","api_version":"1.2.250"}}, open(p+"/maleoon_vkonvk_icd.json","w"), indent=4)'
+	python3 -c 'import json, os; p=os.path.abspath("$(WORK)"); json.dump({"file_format_version":"1.0.0","ICD":{"library_path":p+"/libvulkan_maleoon910.so","api_version":"1.3.250"}}, open(p+"/maleoon_vkonvk_icd.json","w"), indent=4)'
 	@echo "Built $(WORK)/libvulkan_maleoon910.so and $(WORK)/maleoon_vkonvk_icd.json"
 
 test-quick: phase0
@@ -124,11 +128,13 @@ test-icd: icd $(TESTS)
 	./scripts/run_zink.sh ./$(BIN)/test_vk_gs_large
 	@echo "=== [ICD 6/7] Phase 0.5 Tessellation + VS-BDA Load/Store Probe ==="
 	./scripts/run_zink.sh ./$(BIN)/test_vk_tess_vsstore
-	@echo "=== [ICD 7/7] Phase 2 GLES 3.2 + GL 4.0 Core Conformance Suite ==="
+	@echo "=== [ICD 7/8] Phase 2 GLES 3.2 + GL 4.0 Core Conformance Suite ==="
 	./scripts/run_zink.sh ./$(BIN)/test_phase2_features
+	@echo "=== [ICD 8/8] Phase 3 GPU Compute BC1-BC7 16-Format Suite ==="
+	./scripts/run_zink.sh ./$(BIN)/test_vk_bc
 
 test-icd-full: test-icd
-	@echo "=== [ICD 8/8] 100-Shader Batch Stress Suite vs llvmpipe Golden ==="
+	@echo "=== [ICD 9/9] 100-Shader Batch Stress Suite vs llvmpipe Golden ==="
 	LIBGL_ALWAYS_SOFTWARE=1 ./$(BIN)/test_batch_stress --dump $(WORK)/batch_golden.bin
 	./scripts/run_zink.sh ./$(BIN)/test_batch_stress --check $(WORK)/batch_golden.bin
 

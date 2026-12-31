@@ -660,12 +660,30 @@ maleoon_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
          cis[i].subpass = 0;
       }
 
-      /* Strip emulated pNext nodes (dynamic_rendering, local_read, maintenance5) */
+      /* Strip emulated pNext nodes (dynamic_rendering, local_read, maintenance5, feedback) */
+      for (const VkBaseInStructure *n = (const VkBaseInStructure *)cis[i].pNext; n; n = n->pNext) {
+         if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+            const VkPipelineCreationFeedbackCreateInfo *fb =
+               (const VkPipelineCreationFeedbackCreateInfo *)n;
+            if (fb->pPipelineCreationFeedback) {
+               fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+               fb->pPipelineCreationFeedback->duration = 0;
+            }
+            for (uint32_t s = 0; s < fb->pipelineStageCreationFeedbackCount; s++) {
+               if (fb->pPipelineStageCreationFeedbacks) {
+                  fb->pPipelineStageCreationFeedbacks[s].flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+                  fb->pPipelineStageCreationFeedbacks[s].duration = 0;
+               }
+            }
+         }
+      }
+      cis[i].flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
       const VkBaseInStructure *pn = cis[i].pNext;
       while (pn && (pn->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO ||
                     pn->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO ||
                     pn->sType == VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO ||
-                    pn->sType == VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO))
+                    pn->sType == VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO ||
+                    pn->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO))
          pn = pn->pNext;
       cis[i].pNext = pn;
 
@@ -1149,16 +1167,67 @@ maleoon_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
                               const VkDeviceSize *pSizes, const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
-   maleoon_CmdBindVertexBuffers(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets);
-   if (pStrides) {
-      for (uint32_t i = 0; i < bindingCount; i++) {
-         uint32_t b = firstBinding + i;
-         if (b < 16) {
+   struct maleoon_device *dev = cb->device;
+   bool has_null = false;
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      uint32_t b = firstBinding + i;
+      if (b < 16) {
+         cb->vbo_buf[b] = pBuffers[i];
+         cb->vbo_off[b] = pBuffers[i] ? pOffsets[i] : 0;
+         if (pStrides) {
             cb->vbo_stride[b] = (uint32_t)pStrides[i];
             cb->vbo_has_dyn_stride[b] = true;
          }
       }
+      if (pBuffers[i] == VK_NULL_HANDLE)
+         has_null = true;
    }
+
+   if (dev->dispatch_table.CmdBindVertexBuffers2) {
+      if (!has_null || bindingCount > 32) {
+         dev->dispatch_table.CmdBindVertexBuffers2(
+            cb->dispatch_handle, firstBinding, bindingCount,
+            pBuffers, pOffsets, pSizes, pStrides);
+         return;
+      }
+      VkBuffer bufs[32];
+      VkDeviceSize offs[32], szs[32];
+      for (uint32_t i = 0; i < bindingCount; i++) {
+         bufs[i] = pBuffers[i] ? pBuffers[i] : dev->dummy_buf;
+         offs[i] = pBuffers[i] ? pOffsets[i] : 0;
+         if (pSizes)
+            szs[i] = pBuffers[i] ? pSizes[i] : 4096;
+      }
+      dev->dispatch_table.CmdBindVertexBuffers2(
+         cb->dispatch_handle, firstBinding, bindingCount,
+         bufs, offs, pSizes ? szs : NULL, pStrides);
+      return;
+   }
+   maleoon_CmdBindVertexBuffers(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdSetPrimitiveTopology(VkCommandBuffer commandBuffer,
+                                VkPrimitiveTopology primitiveTopology)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->dyn_topology = primitiveTopology;
+   cb->has_dyn_topology = true;
+   if (cb->device->dispatch_table.CmdSetPrimitiveTopology)
+      cb->device->dispatch_table.CmdSetPrimitiveTopology(cb->dispatch_handle, primitiveTopology);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdSetRasterizerDiscardEnable(VkCommandBuffer commandBuffer,
+                                      VkBool32 rasterizerDiscardEnable)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->dyn_rast_discard = rasterizerDiscardEnable;
+   VkBool32 effective = rasterizerDiscardEnable;
+   if (cb->has_bound_pipe && cb->bound_pipe.has_xfb && effective)
+      effective = VK_FALSE;
+   if (cb->device->dispatch_table.CmdSetRasterizerDiscardEnable)
+      cb->device->dispatch_table.CmdSetRasterizerDiscardEnable(cb->dispatch_handle, effective);
 }
 
 /* ---------------- VS-BDA Divisor / Transform Feedback / Query Emulation ---------------- */
@@ -1311,8 +1380,9 @@ maleoon_prepare_draw_aux(struct maleoon_cmd_buffer *cb,
 
    /* Advance CPU-side XFB cursors & XFB primitive query counts */
    if (pm->has_xfb && cb->xfb_active) {
+      VkPrimitiveTopology eff_topo = cb->has_dyn_topology ? cb->dyn_topology : pm->topology;
       uint64_t total_verts = (uint64_t)vertex_count * (uint64_t)(instance_count ? instance_count : 1);
-      uint64_t prims_gen = calc_prim_count(pm->topology, vertex_count, instance_count);
+      uint64_t prims_gen = calc_prim_count(eff_topo, vertex_count, instance_count);
       uint64_t prims_wr = prims_gen;
 
       for (uint32_t b = 0; b < MALEOON_MAX_XFB_BUFS; b++) {
@@ -1322,7 +1392,7 @@ maleoon_prepare_draw_aux(struct maleoon_cmd_buffer *cb,
             uint64_t avail = (cap > cb->xfb_cursor[b]) ? (cap - cb->xfb_cursor[b]) : 0;
             if (bytes > avail) {
                uint64_t fit_verts = avail / pm->xfb_strides[b];
-               uint64_t fit_prims = calc_prim_count(pm->topology, (uint32_t)fit_verts, 1);
+               uint64_t fit_prims = calc_prim_count(eff_topo, (uint32_t)fit_verts, 1);
                if (fit_prims < prims_wr) prims_wr = fit_prims;
                cb->xfb_cursor[b] += (uint32_t)(fit_verts * pm->xfb_strides[b]);
             } else {
@@ -1395,8 +1465,40 @@ maleoon_CmdBindPipeline(VkCommandBuffer commandBuffer,
          cb->has_bound_pipe = false;
       }
       simple_mtx_unlock(&dev->state_mutex);
+   } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      cb->bound_comp_pipe = pipeline;
    }
    dev->dispatch_table.CmdBindPipeline(cb->dispatch_handle, pipelineBindPoint, pipeline);
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+       cb->has_bound_pipe && cb->bound_pipe.has_xfb && cb->dyn_rast_discard &&
+       dev->dispatch_table.CmdSetRasterizerDiscardEnable) {
+      dev->dispatch_table.CmdSetRasterizerDiscardEnable(cb->dispatch_handle, VK_FALSE);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+                              VkPipelineBindPoint pipelineBindPoint,
+                              VkPipelineLayout layout,
+                              uint32_t firstSet,
+                              uint32_t descriptorSetCount,
+                              const VkDescriptorSet *pDescriptorSets,
+                              uint32_t dynamicOffsetCount,
+                              const uint32_t *pDynamicOffsets)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE &&
+       firstSet == 0 && descriptorSetCount > 0 && pDescriptorSets) {
+      cb->bound_comp_layout = layout;
+      cb->bound_comp_ds[0] = pDescriptorSets[0];
+      uint32_t dc = dynamicOffsetCount <= 16 ? dynamicOffsetCount : 16;
+      cb->bound_comp_dyn_count[0] = dc;
+      if (dc && pDynamicOffsets)
+         memcpy(cb->bound_comp_dyn_off[0], pDynamicOffsets, dc * sizeof(uint32_t));
+   }
+   cb->device->dispatch_table.CmdBindDescriptorSets(
+      cb->dispatch_handle, pipelineBindPoint, layout, firstSet,
+      descriptorSetCount, pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -1,0 +1,269 @@
+#version 450
+/*
+ * Copyright © 2026 charlotte-linux / maleoon910-vkonvk contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * GPU Compute decoder for BC7_UNORM_BLOCK & BC7_SRGB_BLOCK (all 8 modes).
+ * Partition / anchor / weight tables match Khronos Data Format Spec 1.3 & Mesa BPTC.
+ */
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcBuf {
+   uint data[];
+};
+
+layout(set = 0, binding = 0, rgba8) writeonly uniform image2DArray dstImg;
+
+layout(push_constant) uniform PC {
+   uvec2 src_bda;
+   uint  src_word_off;
+   uint  row_blocks;
+   uint  slice_blocks;
+   uint  dst_x;
+   uint  dst_y;
+   uint  dst_z;
+   uint  width;
+   uint  height;
+   uint  mode;
+   uint  pad;
+} pc;
+
+const uint kPart2[64] = uint[64](
+   0x50505050u, 0x40404040u, 0x54545454u, 0x54505040u,
+   0x50404000u, 0x55545450u, 0x55545040u, 0x54504000u,
+   0x50400000u, 0x55555450u, 0x55544000u, 0x54400000u,
+   0x55555440u, 0x55550000u, 0x55555500u, 0x55000000u,
+   0x55150100u, 0x00004054u, 0x15010000u, 0x00405054u,
+   0x00004050u, 0x15050100u, 0x05010000u, 0x40505054u,
+   0x00404050u, 0x05010100u, 0x14141414u, 0x05141450u,
+   0x01155440u, 0x00555500u, 0x15014054u, 0x05414150u,
+   0x44444444u, 0x55005500u, 0x11441144u, 0x05055050u,
+   0x05500550u, 0x11114444u, 0x41144114u, 0x44111144u,
+   0x15055054u, 0x01055040u, 0x05041050u, 0x05455150u,
+   0x14414114u, 0x50050550u, 0x41411414u, 0x00141400u,
+   0x00041504u, 0x00105410u, 0x10541000u, 0x04150400u,
+   0x50410514u, 0x41051450u, 0x05415014u, 0x14054150u,
+   0x41050514u, 0x41505014u, 0x40011554u, 0x54150140u,
+   0x50505500u, 0x00555050u, 0x15151010u, 0x54540404u
+);
+
+const uint kPart3[64] = uint[64](
+   0xaa685050u, 0x6a5a5040u, 0x5a5a4200u, 0x5450a0a8u,
+   0xa5a50000u, 0xa0a05050u, 0x5555a0a0u, 0x5a5a5050u,
+   0xaa550000u, 0xaa555500u, 0xaaaa5500u, 0x90909090u,
+   0x94949494u, 0xa4a4a4a4u, 0xa9a59450u, 0x2a0a4250u,
+   0xa5945040u, 0x0a425054u, 0xa5a5a500u, 0x55a0a0a0u,
+   0xa8a85454u, 0x6a6a4040u, 0xa4a45000u, 0x1a1a0500u,
+   0x0050a4a4u, 0xaaa59090u, 0x14696914u, 0x69691400u,
+   0xa08585a0u, 0xaa821414u, 0x50a4a450u, 0x6a5a0200u,
+   0xa9a58000u, 0x5090a0a8u, 0xa8a09050u, 0x24242424u,
+   0x00aa5500u, 0x24924924u, 0x24499224u, 0x50a50a50u,
+   0x500aa550u, 0xaaaa4444u, 0x66660000u, 0xa5a0a5a0u,
+   0x50a050a0u, 0x69286928u, 0x44aaaa44u, 0x66666600u,
+   0xaa444444u, 0x54a854a8u, 0x95809580u, 0x96969600u,
+   0xa85454a8u, 0x80959580u, 0xaa141414u, 0x96960000u,
+   0xaaaa1414u, 0xa05050a0u, 0xa0a5a5a0u, 0x96000000u,
+   0x40804080u, 0xa9a8a9a8u, 0xaaaaaa44u, 0x2a4a5254u
+);
+
+const uint kAnchor2[64] = uint[64](
+   15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u,
+   15u, 2u, 8u, 2u, 2u, 8u, 8u,15u, 2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u,
+   15u,15u, 6u, 8u, 2u, 8u,15u,15u, 2u, 8u, 2u, 2u, 2u,15u,15u, 6u,
+    6u, 2u, 6u, 8u,15u,15u, 2u, 2u,15u,15u,15u,15u,15u, 2u, 2u,15u
+);
+
+const uint kAnchor3a[64] = uint[64](
+    3u, 3u,15u,15u, 8u, 3u,15u,15u, 8u, 8u, 6u, 6u, 6u, 5u, 3u, 3u,
+    3u, 3u, 8u,15u, 3u, 3u, 6u,10u, 5u, 8u, 8u, 6u, 8u, 5u,15u,15u,
+    8u,15u, 3u, 5u, 6u,10u, 8u,15u,15u, 3u,15u, 5u,15u,15u,15u,15u,
+    3u,15u, 5u, 5u, 5u, 8u, 5u,10u, 5u,10u, 8u,13u,15u,12u, 3u, 3u
+);
+
+const uint kAnchor3b[64] = uint[64](
+   15u, 8u, 8u, 3u,15u,15u, 3u, 8u,15u,15u,15u,15u,15u,15u,15u, 8u,
+   15u, 8u,15u, 3u,15u, 8u,15u, 8u, 3u,15u, 6u,10u,15u,15u,10u, 8u,
+   15u, 3u,15u,10u,10u, 8u, 9u,10u, 6u,15u, 8u,15u, 3u, 6u, 6u, 8u,
+   15u, 3u,15u,15u,15u,15u,15u,15u,15u,15u,15u,15u, 3u,15u,15u, 8u
+);
+
+/* Mode descriptors for modes 0..7 */
+const uint kSubsets[8]    = uint[8](3u, 2u, 3u, 2u, 1u, 1u, 1u, 2u);
+const uint kPartBits[8]   = uint[8](4u, 6u, 6u, 6u, 0u, 0u, 0u, 6u);
+const uint kRotBits[8]    = uint[8](0u, 0u, 0u, 0u, 2u, 2u, 0u, 0u);
+const uint kIdxSelBits[8] = uint[8](0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u);
+const uint kColorBits[8]  = uint[8](4u, 6u, 5u, 7u, 5u, 7u, 7u, 5u);
+const uint kAlphaBits[8]  = uint[8](0u, 0u, 0u, 0u, 6u, 8u, 7u, 5u);
+const uint kEpPbits[8]    = uint[8](1u, 0u, 0u, 1u, 0u, 0u, 1u, 1u);
+const uint kShPbits[8]    = uint[8](0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u);
+const uint kIdxBits[8]    = uint[8](3u, 3u, 2u, 2u, 2u, 2u, 4u, 2u);
+const uint kIdx2Bits[8]   = uint[8](0u, 0u, 0u, 0u, 3u, 2u, 0u, 0u);
+
+const uint kWeights2[4]  = uint[4](0u, 21u, 43u, 64u);
+const uint kWeights3[8]  = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
+const uint kWeights4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
+
+uint get_bits(uvec4 b, uint bit_off, uint n_bits) {
+   if (n_bits == 0u) return 0u;
+   uint w = bit_off >> 5u;
+   uint s = bit_off & 31u;
+   uint v = b[w] >> s;
+   if (s + n_bits > 32u)
+      v |= b[w + 1u] << (32u - s);
+   return v & ((1u << n_bits) - 1u);
+}
+
+uint expand_u8(uint v, uint bits) {
+   return (v << (8u - bits)) | (v >> (2u * bits - 8u));
+}
+
+uint get_weight(uint idx, uint bits) {
+   if (bits == 2u) return kWeights2[idx];
+   if (bits == 3u) return kWeights3[idx];
+   return kWeights4[idx];
+}
+
+void main() {
+   uint gx = gl_GlobalInvocationID.x;
+   uint gy = gl_GlobalInvocationID.y;
+   uint gz = gl_GlobalInvocationID.z;
+   if (gx >= pc.width || gy >= pc.height)
+      return;
+
+   uint bx = gx >> 2u;
+   uint by = gy >> 2u;
+   uint texel = (gx & 3u) | ((gy & 3u) << 2u);
+   uint blk = gz * pc.slice_blocks + by * pc.row_blocks + bx;
+   SrcBuf sb = SrcBuf(pc.src_bda);
+   uint woff = pc.src_word_off + blk * 4u;
+   uvec4 b = uvec4(sb.data[woff + 0u], sb.data[woff + 1u],
+                   sb.data[woff + 2u], sb.data[woff + 3u]);
+
+   uint low8 = b.x & 0xFFu;
+   if (low8 == 0u) {
+      imageStore(dstImg, ivec3(int(pc.dst_x + gx), int(pc.dst_y + gy), int(pc.dst_z + gz)),
+                 vec4(0.0));
+      return;
+   }
+
+   uint m = uint(findLSB(low8));
+   uint bit_off = m + 1u;
+   uint n_sub = kSubsets[m];
+   uint part = get_bits(b, bit_off, kPartBits[m]);
+   bit_off += kPartBits[m];
+
+   uint subset = 0u;
+   if (n_sub == 2u)
+      subset = (kPart2[part] >> (texel * 2u)) & 3u;
+   else if (n_sub == 3u)
+      subset = (kPart3[part] >> (texel * 2u)) & 3u;
+
+   uint rot = get_bits(b, bit_off, kRotBits[m]);
+   bit_off += kRotBits[m];
+   uint idx_sel = get_bits(b, bit_off, kIdxSelBits[m]);
+   bit_off += kIdxSelBits[m];
+
+   uint cbits = kColorBits[m];
+   uint abits = kAlphaBits[m];
+   uint n_ep = n_sub * 2u;
+   uint ep_r_off = bit_off;
+   uint ep_g_off = ep_r_off + n_ep * cbits;
+   uint ep_b_off = ep_g_off + n_ep * cbits;
+   uint ep_a_off = ep_b_off + n_ep * cbits;
+   uint pbit_off = ep_a_off + n_ep * abits;
+
+   uint s0 = subset * 2u;
+   uint s1 = s0 + 1u;
+   uvec4 e0, e1;
+   e0.x = get_bits(b, ep_r_off + s0 * cbits, cbits);
+   e1.x = get_bits(b, ep_r_off + s1 * cbits, cbits);
+   e0.y = get_bits(b, ep_g_off + s0 * cbits, cbits);
+   e1.y = get_bits(b, ep_g_off + s1 * cbits, cbits);
+   e0.z = get_bits(b, ep_b_off + s0 * cbits, cbits);
+   e1.z = get_bits(b, ep_b_off + s1 * cbits, cbits);
+   if (abits > 0u) {
+      e0.w = get_bits(b, ep_a_off + s0 * abits, abits);
+      e1.w = get_bits(b, ep_a_off + s1 * abits, abits);
+   } else {
+      e0.w = 255u;
+      e1.w = 255u;
+   }
+
+   uint pbits_total = 0u;
+   uint has_p = kEpPbits[m] + kShPbits[m];
+   if (kEpPbits[m] != 0u) {
+      uint p0 = get_bits(b, pbit_off + s0, 1u);
+      uint p1 = get_bits(b, pbit_off + s1, 1u);
+      e0.xyz = (e0.xyz << 1u) | p0;
+      e1.xyz = (e1.xyz << 1u) | p1;
+      if (abits > 0u) {
+         e0.w = (e0.w << 1u) | p0;
+         e1.w = (e1.w << 1u) | p1;
+      }
+      pbits_total = n_ep;
+   } else if (kShPbits[m] != 0u) {
+      uint ps = get_bits(b, pbit_off + subset, 1u);
+      e0.xyz = (e0.xyz << 1u) | ps;
+      e1.xyz = (e1.xyz << 1u) | ps;
+      pbits_total = n_sub;
+   }
+
+   uint cb_tot = cbits + has_p;
+   e0.xyz = uvec3(expand_u8(e0.x, cb_tot), expand_u8(e0.y, cb_tot), expand_u8(e0.z, cb_tot));
+   e1.xyz = uvec3(expand_u8(e1.x, cb_tot), expand_u8(e1.y, cb_tot), expand_u8(e1.z, cb_tot));
+   if (abits > 0u) {
+      uint ab_tot = abits + has_p;
+      e0.w = expand_u8(e0.w, ab_tot);
+      e1.w = expand_u8(e1.w, ab_tot);
+   }
+
+   uint idx_base = pbit_off + pbits_total;
+   uint anc_before = 0u;
+   bool is_anc = (texel == 0u);
+   if (texel > 0u) {
+      anc_before = 1u;
+      if (n_sub == 2u) {
+         uint a2 = kAnchor2[part];
+         if (texel > a2) anc_before++;
+         if (texel == a2) is_anc = true;
+      } else if (n_sub == 3u) {
+         uint a2 = kAnchor3a[part];
+         uint a3 = kAnchor3b[part];
+         if (texel > a2) anc_before++;
+         if (texel > a3) anc_before++;
+         if (texel == a2 || texel == a3) is_anc = true;
+      }
+   }
+
+   uint ib1 = kIdxBits[m];
+   uint ib2 = kIdx2Bits[m];
+   uint p_off = idx_base + texel * ib1 - anc_before;
+   uint idx0 = get_bits(b, p_off, is_anc ? (ib1 - 1u) : ib1);
+   uint idx1 = 0u;
+   if (ib2 > 0u) {
+      uint s_off = idx_base + 16u * ib1 - n_sub + texel * ib2 - anc_before;
+      idx1 = get_bits(b, s_off, is_anc ? (ib2 - 1u) : ib2);
+   }
+
+   uint c_idx  = (idx_sel != 0u) ? idx1 : idx0;
+   uint c_ib   = (idx_sel != 0u) ? ib2  : ib1;
+   uint a_idx  = (ib2 > 0u && idx_sel == 0u) ? idx1 : idx0;
+   uint a_ib   = (ib2 > 0u && idx_sel == 0u) ? ib2  : ib1;
+
+   uint cw = get_weight(c_idx, c_ib);
+   uint aw = get_weight(a_idx, a_ib);
+   uvec4 res;
+   res.xyz = ((64u - cw) * e0.xyz + cw * e1.xyz + 32u) >> 6u;
+   res.w   = ((64u - aw) * e0.w   + aw * e1.w   + 32u) >> 6u;
+
+   if (rot == 1u)      res = uvec4(res.w, res.y, res.z, res.x);
+   else if (rot == 2u) res = uvec4(res.x, res.w, res.z, res.y);
+   else if (rot == 3u) res = uvec4(res.x, res.y, res.w, res.z);
+
+   imageStore(dstImg, ivec3(int(pc.dst_x + gx), int(pc.dst_y + gy), int(pc.dst_z + gz)),
+              vec4(res) / 255.0);
+}

@@ -131,10 +131,10 @@ maleoon_EnumerateInstanceVersion(uint32_t *pApiVersion)
    if (!maleoon_vendor_init())
       return vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
 
-   uint32_t ver = VK_MAKE_API_VERSION(0, 1, 2, 250);
+   uint32_t ver = VK_MAKE_API_VERSION(0, 1, 3, 250);
    if (g_vendor_enum_version) {
       uint32_t v = 0;
-      if (g_vendor_enum_version(&v) == VK_SUCCESS && v >= VK_API_VERSION_1_2)
+      if (g_vendor_enum_version(&v) == VK_SUCCESS && v > ver)
          ver = v;
    }
    *pApiVersion = ver;

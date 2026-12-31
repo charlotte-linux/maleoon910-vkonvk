@@ -3,6 +3,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
+#include <linux/sync_file.h>
+
 #include "maleoon_private.h"
 #include "maleoon_entrypoints.h"
 #include "maleoon_trampolines.h"
@@ -33,7 +38,17 @@ is_emulated_device_feature_stype(VkStructureType st)
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT ||
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT ||
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES ||
-          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
 }
 
 static uint32_t
@@ -215,6 +230,7 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    dev->physical = pdev;
+   dev->dummy_dmabuf_fd = -1;
    simple_mtx_init(&dev->cmd_mutex, mtx_plain);
    list_inithead(&dev->cmd_buffers);
    simple_mtx_init(&dev->state_mutex, mtx_plain);
@@ -319,23 +335,26 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
       vendor_ci.pNext = &local_bda;
    }
 
-   /* Strip emulated core features (dualSrcBlend / logicOp) before calling vendor CreateDevice */
+   /* Strip emulated core features (dualSrcBlend / logicOp / textureCompressionBC) before calling vendor CreateDevice */
    VkPhysicalDeviceFeatures clean_core_feats = {0};
    if (vendor_ci.pEnabledFeatures) {
       clean_core_feats = *vendor_ci.pEnabledFeatures;
       clean_core_feats.dualSrcBlend = VK_FALSE;
       clean_core_feats.logicOp = VK_FALSE;
+      clean_core_feats.textureCompressionBC = VK_FALSE;
       vendor_ci.pEnabledFeatures = &clean_core_feats;
    }
    VkPhysicalDeviceFeatures2 *f2_node = NULL;
-   VkBool32 f2_orig_dual = VK_FALSE, f2_orig_logic = VK_FALSE;
+   VkBool32 f2_orig_dual = VK_FALSE, f2_orig_logic = VK_FALSE, f2_orig_bc = VK_FALSE;
    for (VkBaseOutStructure *cur = (VkBaseOutStructure *)vendor_ci.pNext; cur; cur = cur->pNext) {
       if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
          f2_node = (VkPhysicalDeviceFeatures2 *)cur;
          f2_orig_dual = f2_node->features.dualSrcBlend;
          f2_orig_logic = f2_node->features.logicOp;
+         f2_orig_bc = f2_node->features.textureCompressionBC;
          f2_node->features.dualSrcBlend = VK_FALSE;
          f2_node->features.logicOp = VK_FALSE;
+         f2_node->features.textureCompressionBC = VK_FALSE;
          break;
       }
    }
@@ -345,6 +364,7 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    if (f2_node) {
       f2_node->features.dualSrcBlend = f2_orig_dual;
       f2_node->features.logicOp = f2_orig_logic;
+      f2_node->features.textureCompressionBC = f2_orig_bc;
    }
    if (v12_f)
       v12_f->bufferDeviceAddress = v12_orig_bda;
@@ -406,6 +426,7 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->layout_map = _mesa_hash_table_u64_create(NULL);
    dev->pipe_map = _mesa_hash_table_u64_create(NULL);
    dev->qpool_map = _mesa_hash_table_u64_create(NULL);
+   dev->bc_img_map = _mesa_hash_table_u64_create(NULL);
 
    maleoon_init_dummy_resources(dev);
 
@@ -499,6 +520,7 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->tbdr_pool) dev->dispatch_table.DestroyDescriptorPool(vdev, dev->tbdr_pool, NULL);
    if (dev->tbdr_dsl) dev->dispatch_table.DestroyDescriptorSetLayout(vdev, dev->tbdr_dsl, NULL);
    if (dev->empty_dsl) dev->dispatch_table.DestroyDescriptorSetLayout(vdev, dev->empty_dsl, NULL);
+   maleoon_bc_device_destroy(dev);
 
    if (dev->aux_ptr && dev->aux_mem)
       dev->dispatch_table.UnmapMemory(vdev, dev->aux_mem);
@@ -542,6 +564,11 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       _mesa_hash_table_u64_destroy(dev->qpool_map);
    }
 
+   if (dev->dummy_dmabuf_fd >= 0) {
+      close(dev->dummy_dmabuf_fd);
+      dev->dummy_dmabuf_fd = -1;
+   }
+   if (dev->dummy_dmabuf_mem) dev->dispatch_table.FreeMemory(vdev, dev->dummy_dmabuf_mem, NULL);
    if (dev->dummy_sampler) dev->dispatch_table.DestroySampler(vdev, dev->dummy_sampler, NULL);
    if (dev->dummy_img_view) dev->dispatch_table.DestroyImageView(vdev, dev->dummy_img_view, NULL);
    if (dev->dummy_img) dev->dispatch_table.DestroyImage(vdev, dev->dummy_img, NULL);
@@ -697,6 +724,113 @@ maleoon_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
    dev->dispatch_table.DestroyCommandPool(dev->dispatch_handle, commandPool, NULL);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+                           const VkCommandBufferBeginInfo *pBeginInfo)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->bound_gfx_pipe = VK_NULL_HANDLE;
+   cb->has_bound_pipe = false;
+   cb->bound_comp_pipe = VK_NULL_HANDLE;
+   cb->bound_comp_layout = VK_NULL_HANDLE;
+   cb->bound_comp_ds[0] = VK_NULL_HANDLE;
+   cb->bound_comp_dyn_count[0] = 0;
+   cb->in_render_pass = false;
+   cb->active_n_color = 0;
+   cb->n_xfb_upd = 0;
+   cb->has_dyn_topology = false;
+   cb->dyn_rast_discard = VK_FALSE;
+   return cb->device->dispatch_table.BeginCommandBuffer(cb->dispatch_handle, pBeginInfo);
+}
+
+static uint64_t
+unwrap_object_handle(VkObjectType objectType, uint64_t objectHandle)
+{
+   switch (objectType) {
+   case VK_OBJECT_TYPE_INSTANCE: {
+      VK_FROM_HANDLE(maleoon_instance, inst, (VkInstance)(uintptr_t)objectHandle);
+      return inst ? (uint64_t)(uintptr_t)inst->dispatch_handle : 0;
+   }
+   case VK_OBJECT_TYPE_PHYSICAL_DEVICE: {
+      VK_FROM_HANDLE(maleoon_physical_device, pdev, (VkPhysicalDevice)(uintptr_t)objectHandle);
+      return pdev ? (uint64_t)(uintptr_t)pdev->dispatch_handle : 0;
+   }
+   case VK_OBJECT_TYPE_DEVICE: {
+      VK_FROM_HANDLE(maleoon_device, dev, (VkDevice)(uintptr_t)objectHandle);
+      return dev ? (uint64_t)(uintptr_t)dev->dispatch_handle : 0;
+   }
+   case VK_OBJECT_TYPE_QUEUE: {
+      VK_FROM_HANDLE(maleoon_queue, q, (VkQueue)(uintptr_t)objectHandle);
+      return q ? (uint64_t)(uintptr_t)q->dispatch_handle : 0;
+   }
+   case VK_OBJECT_TYPE_COMMAND_BUFFER: {
+      VK_FROM_HANDLE(maleoon_cmd_buffer, cb, (VkCommandBuffer)(uintptr_t)objectHandle);
+      return cb ? (uint64_t)(uintptr_t)cb->dispatch_handle : 0;
+   }
+   default:
+      return objectHandle;
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_CreatePrivateDataSlot(VkDevice _device,
+                              const VkPrivateDataSlotCreateInfo *pCreateInfo,
+                              const VkAllocationCallbacks *pAllocator,
+                              VkPrivateDataSlot *pPrivateDataSlot)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (dev->dispatch_table.CreatePrivateDataSlot)
+      return dev->dispatch_table.CreatePrivateDataSlot(dev->dispatch_handle, pCreateInfo, NULL, pPrivateDataSlot);
+   return vk_common_CreatePrivateDataSlot(_device, pCreateInfo, pAllocator, pPrivateDataSlot);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_DestroyPrivateDataSlot(VkDevice _device,
+                               VkPrivateDataSlot privateDataSlot,
+                               const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (dev->dispatch_table.DestroyPrivateDataSlot)
+      dev->dispatch_table.DestroyPrivateDataSlot(dev->dispatch_handle, privateDataSlot, NULL);
+   else
+      vk_common_DestroyPrivateDataSlot(_device, privateDataSlot, pAllocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_SetPrivateData(VkDevice _device,
+                       VkObjectType objectType,
+                       uint64_t objectHandle,
+                       VkPrivateDataSlot privateDataSlot,
+                       uint64_t data)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (dev->dispatch_table.SetPrivateData) {
+      return dev->dispatch_table.SetPrivateData(
+         dev->dispatch_handle, objectType,
+         unwrap_object_handle(objectType, objectHandle),
+         privateDataSlot, data);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_GetPrivateData(VkDevice _device,
+                       VkObjectType objectType,
+                       uint64_t objectHandle,
+                       VkPrivateDataSlot privateDataSlot,
+                       uint64_t *pData)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (dev->dispatch_table.GetPrivateData) {
+      dev->dispatch_table.GetPrivateData(
+         dev->dispatch_handle, objectType,
+         unwrap_object_handle(objectType, objectHandle),
+         privateDataSlot, pData);
+   } else if (pData) {
+      *pData = 0;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 maleoon_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                            uint32_t commandBufferCount,
@@ -821,14 +955,29 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    VK_FROM_HANDLE(maleoon_device, dev, _device);
    VkImageCreateInfo ci = *pCreateInfo;
    VkExternalMemoryImageCreateInfo emi = {0};
-   bool need_rewrite = (ci.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
+   VkImageFormatListCreateInfo bc_fl = {0};
+   VkFormat bc_fl_fmts[2] = { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM };
+   bool is_bc = maleoon_format_is_bc(ci.format);
+   bool need_rewrite = (ci.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) || is_bc;
+
+   if (is_bc) {
+      ci.format = maleoon_bc_backing_format(ci.format);
+      ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT;
+      ci.flags &= ~VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+      if (maleoon_bc_is_srgb(pCreateInfo->format))
+         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      if (ci.imageType == VK_IMAGE_TYPE_3D)
+         ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+   }
 
    for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci.pNext; n; n = n->pNext) {
       if (n->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO ||
           n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT ||
           n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT ||
           n->sType == VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA ||
-          n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR) {
+          n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR ||
+          (is_bc && n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)) {
          need_rewrite = true;
       }
    }
@@ -858,6 +1007,8 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
              n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT ||
              n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR)
             continue;
+         if (is_bc && n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
+            continue;
          if (n->sType == VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA) {
             const struct wsi_image_create_info *wsi_ci =
                (const struct wsi_image_create_info *)n;
@@ -880,6 +1031,13 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
             ncopies++;
          }
       }
+      if (is_bc && maleoon_bc_is_srgb(pCreateInfo->format)) {
+         bc_fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+         bc_fl.viewFormatCount = 2;
+         bc_fl.pViewFormats = bc_fl_fmts;
+         *tail = (VkBaseOutStructure *)&bc_fl;
+         tail = (VkBaseOutStructure **)&bc_fl.pNext;
+      }
       ci.pNext = head;
       r = dev->dispatch_table.CreateImage(dev->dispatch_handle, &ci, NULL, pImage);
    }
@@ -896,6 +1054,22 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
             break;
          }
       }
+      if (is_bc && dev->bc_img_map) {
+         struct maleoon_bc_img_meta *meta = calloc(1, sizeof(*meta));
+         if (meta) {
+            meta->image = *pImage;
+            meta->bc_format = pCreateInfo->format;
+            meta->backing_format = maleoon_bc_backing_format(pCreateInfo->format);
+            meta->storage_format = maleoon_bc_storage_format(pCreateInfo->format);
+            meta->image_type = pCreateInfo->imageType;
+            meta->app_usage = pCreateInfo->usage;
+            meta->extent = pCreateInfo->extent;
+            meta->mip_levels = pCreateInfo->mipLevels ? pCreateInfo->mipLevels : 1;
+            meta->array_layers = pCreateInfo->arrayLayers ? pCreateInfo->arrayLayers : 1;
+            meta->is_srgb = maleoon_bc_is_srgb(pCreateInfo->format);
+            _mesa_hash_table_u64_insert(dev->bc_img_map, (uint64_t)(uintptr_t)*pImage, meta);
+         }
+      }
       simple_mtx_unlock(&dev->state_mutex);
    }
    return r;
@@ -907,6 +1081,7 @@ maleoon_DestroyImage(VkDevice _device, VkImage image,
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
    if (image) {
+      maleoon_bc_image_destroy(dev, image);
       simple_mtx_lock(&dev->state_mutex);
       for (int i = 0; i < MALEOON_MAX_IMGS; i++) {
          if (dev->imgs[i].img == image) {
@@ -924,7 +1099,33 @@ maleoon_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateIn
                         const VkAllocationCallbacks *pAllocator, VkImageView *pView)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   VkResult r = dev->dispatch_table.CreateImageView(dev->dispatch_handle, pCreateInfo, NULL, pView);
+   VkImageViewCreateInfo ivci = *pCreateInfo;
+   VkImageViewUsageCreateInfo ivu = {0};
+   const VkImageViewCreateInfo *use_ci = pCreateInfo;
+
+   if (maleoon_format_is_bc(ivci.format)) {
+      bool is_srgb = maleoon_bc_is_srgb(ivci.format);
+      ivci.format = maleoon_bc_backing_format(ivci.format);
+      if (is_srgb && !vk_find_struct_const(ivci.pNext, IMAGE_VIEW_USAGE_CREATE_INFO)) {
+         VkImageUsageFlags app_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+         simple_mtx_lock(&dev->state_mutex);
+         if (dev->bc_img_map) {
+            struct maleoon_bc_img_meta *meta =
+               _mesa_hash_table_u64_search(dev->bc_img_map, (uint64_t)(uintptr_t)ivci.image);
+            if (meta && meta->app_usage)
+               app_usage = meta->app_usage & ~VK_IMAGE_USAGE_STORAGE_BIT;
+         }
+         simple_mtx_unlock(&dev->state_mutex);
+         if (!app_usage) app_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+         ivu.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+         ivu.pNext = ivci.pNext;
+         ivu.usage = app_usage;
+         ivci.pNext = &ivu;
+      }
+      use_ci = &ivci;
+   }
+
+   VkResult r = dev->dispatch_table.CreateImageView(dev->dispatch_handle, use_ci, NULL, pView);
    if (r == VK_SUCCESS && pView && *pView) {
       simple_mtx_lock(&dev->state_mutex);
       VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1190,6 +1391,79 @@ maleoon_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
    VkMemoryGetFdInfoKHR info = *pGetFdInfo;
    info.handleType = maleoon_translate_handle_types(info.handleType);
    return dev->dispatch_table.GetMemoryFdKHR(dev->dispatch_handle, &info, pFd);
+}
+
+static int
+maleoon_export_signaled_sync_fd(struct maleoon_device *dev)
+{
+   simple_mtx_lock(&dev->state_mutex);
+   if (dev->dummy_dmabuf_fd < 0 && dev->dispatch_table.GetMemoryFdKHR) {
+      VkExportMemoryAllocateInfo exp_ai = {
+         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+      };
+      VkMemoryAllocateInfo mai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &exp_ai,
+         .allocationSize = 4096,
+         .memoryTypeIndex = 0,
+      };
+      if (dev->dispatch_table.AllocateMemory(dev->dispatch_handle, &mai, NULL,
+                                             &dev->dummy_dmabuf_mem) == VK_SUCCESS) {
+         VkMemoryGetFdInfoKHR gfi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            .memory = dev->dummy_dmabuf_mem,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+         };
+         int fd = -1;
+         if (dev->dispatch_table.GetMemoryFdKHR(dev->dispatch_handle, &gfi, &fd) == VK_SUCCESS)
+            dev->dummy_dmabuf_fd = fd;
+      }
+   }
+   int dmabuf_fd = dev->dummy_dmabuf_fd;
+   simple_mtx_unlock(&dev->state_mutex);
+
+   if (dmabuf_fd < 0)
+      return -1;
+
+   struct dma_buf_export_sync_file esf = {
+      .flags = DMA_BUF_SYNC_READ,
+      .fd = -1,
+   };
+   if (ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &esf) == 0 && esf.fd >= 0)
+      return esf.fd;
+   return -1;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_GetSemaphoreFdKHR(VkDevice _device, const VkSemaphoreGetFdInfoKHR *pGetFdInfo, int *pFd)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (!dev->dispatch_table.GetSemaphoreFdKHR)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   int fd = -1;
+   VkResult r = dev->dispatch_table.GetSemaphoreFdKHR(dev->dispatch_handle, pGetFdInfo, &fd);
+   if (r != VK_SUCCESS)
+      return r;
+
+   if (pGetFdInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
+      bool valid_sync_file = false;
+      if (fd >= 0) {
+         struct sync_file_info sfi = {0};
+         if (ioctl(fd, SYNC_IOC_FILE_INFO, &sfi) == 0)
+            valid_sync_file = true;
+      }
+      if (!valid_sync_file) {
+         MLOG("GetSemaphoreFdKHR(SYNC_FD) vendor fd=%d not a valid sync_file -> exporting signaled sync_file", fd);
+         if (fd >= 0)
+            close(fd);
+         fd = maleoon_export_signaled_sync_fd(dev);
+      }
+   }
+
+   *pFd = fd;
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1607,9 +1881,25 @@ maleoon_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo
 }
 
 VKAPI_ATTR void VKAPI_CALL
-maleoon_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pInfo)
+maleoon_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
+                             VkBuffer srcBuffer,
+                             VkImage dstImage,
+                             VkImageLayout dstImageLayout,
+                             uint32_t regionCount,
+                             const VkBufferImageCopy *pRegions)
 {
    VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   if (maleoon_bc_cmd_copy_buffer_to_image(cb, srcBuffer, dstImage, dstImageLayout,
+                                           regionCount, pRegions))
+      return;
+   cb->device->dispatch_table.CmdCopyBufferToImage(cb->dispatch_handle,
+                                                   srcBuffer, dstImage, dstImageLayout,
+                                                   regionCount, pRegions);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pInfo)
+{
    uint32_t n = pInfo->regionCount;
    VkBufferImageCopy stack_r[8] = {0};
    VkBufferImageCopy *r = n <= 8 ? stack_r : calloc(n, sizeof(*r));
@@ -1623,9 +1913,8 @@ maleoon_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferT
          .imageExtent = pInfo->pRegions[i].imageExtent,
       };
    }
-   cb->device->dispatch_table.CmdCopyBufferToImage(cb->dispatch_handle,
-                                                   pInfo->srcBuffer, pInfo->dstImage,
-                                                   pInfo->dstImageLayout, n, r);
+   maleoon_CmdCopyBufferToImage(commandBuffer, pInfo->srcBuffer, pInfo->dstImage,
+                                pInfo->dstImageLayout, n, r);
    if (r != stack_r) free(r);
 }
 
