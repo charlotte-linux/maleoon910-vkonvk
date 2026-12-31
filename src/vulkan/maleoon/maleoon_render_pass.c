@@ -147,8 +147,8 @@ maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key
          atts[n_att] = (VkAttachmentDescription){
             .format = k->c_fmt[i],
             .samples = k->c_samp[i] ? k->c_samp[i] : VK_SAMPLE_COUNT_1_BIT,
-            .loadOp = k->c_load[i],
-            .storeOp = k->c_store[i],
+            .loadOp = maleoon_sanitize_load_op(k->c_load[i]),
+            .storeOp = maleoon_sanitize_store_op(k->c_store[i]),
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout = lay,
@@ -190,10 +190,10 @@ maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key
       atts[n_att] = (VkAttachmentDescription){
          .format = k->ds_fmt,
          .samples = k->ds_samp ? k->ds_samp : VK_SAMPLE_COUNT_1_BIT,
-         .loadOp = k->d_load,
-         .storeOp = k->d_store,
-         .stencilLoadOp = k->s_load,
-         .stencilStoreOp = k->s_store,
+         .loadOp = maleoon_sanitize_load_op(k->d_load),
+         .storeOp = maleoon_sanitize_store_op(k->d_store),
+         .stencilLoadOp = maleoon_sanitize_load_op(k->s_load),
+         .stencilStoreOp = maleoon_sanitize_store_op(k->s_store),
          .initialLayout = dlay,
          .finalLayout = dlay,
       };
@@ -1075,10 +1075,18 @@ maleoon_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
                }
 
                if (raw_w && (vs_rw.n_div_attrs > 0 || (has_xfb && inline_smci) || has_tess_stage)) {
-                  uint32_t *pv_wrapped = NULL;
-                  size_t pv_nw = 0;
+                  uint32_t *san_w = NULL;
+                  size_t san_nw = 0;
                   const uint32_t *cur_w = raw_w;
                   size_t cur_nw = raw_nw;
+                  if (maleoon_spv_base_sanitize(cur_w, cur_nw, false, &san_w, &san_nw) &&
+                      san_w && san_nw >= 5) {
+                     cur_w = san_w;
+                     cur_nw = san_nw;
+                  }
+
+                  uint32_t *pv_wrapped = NULL;
+                  size_t pv_nw = 0;
                   if (has_tess_stage &&
                       maleoon_spv_wrap_vs_per_vertex(cur_w, cur_nw, &pv_wrapped, &pv_nw) &&
                       pv_wrapped && pv_nw >= 5) {
@@ -1108,10 +1116,12 @@ maleoon_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
                      }
                      free(rewritten);
                      free(pv_wrapped);
+                     free(san_w);
                      continue;
                   }
                   free(rewritten);
                   free(pv_wrapped);
+                  free(san_w);
                }
             } else if (st->stage == VK_SHADER_STAGE_FRAGMENT_BIT && pmetas[i].tbdr_blend) {
                const uint32_t *raw_w = NULL;
@@ -1128,9 +1138,19 @@ maleoon_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
                }
 
                if (raw_w) {
+                  uint32_t *san_w = NULL;
+                  size_t san_nw = 0;
+                  const uint32_t *cur_w = raw_w;
+                  size_t cur_nw = raw_nw;
+                  if (maleoon_spv_base_sanitize(cur_w, cur_nw, false, &san_w, &san_nw) &&
+                      san_w && san_nw >= 5) {
+                     cur_w = san_w;
+                     cur_nw = san_nw;
+                  }
+
                   uint32_t *rewritten = NULL;
                   size_t rw_nw = 0;
-                  if (maleoon_spv_rewrite_fs_blend(raw_w, raw_nw, &fs_blend, &rewritten, &rw_nw) &&
+                  if (maleoon_spv_rewrite_fs_blend(cur_w, cur_nw, &fs_blend, &rewritten, &rw_nw) &&
                       rewritten && rw_nw >= 5) {
                      VkShaderModule new_mod = VK_NULL_HANDLE;
                      if (create_vendor_shader_module_raw(dev, rewritten, rw_nw, &new_mod) == VK_SUCCESS) {
@@ -1141,9 +1161,11 @@ maleoon_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
                            temp_mods[n_temp_mods++] = new_mod;
                      }
                      free(rewritten);
+                     free(san_w);
                      continue;
                   }
                   free(rewritten);
+                  free(san_w);
                }
             }
 
@@ -2121,10 +2143,110 @@ maleoon_GetImageSubresourceLayout2(VkDevice _device, VkImage image,
       &pLayout->subresourceLayout);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_CreateRenderPass(VkDevice _device,
+                         const VkRenderPassCreateInfo *pCreateInfo,
+                         const VkAllocationCallbacks *pAllocator,
+                         VkRenderPass *pRenderPass)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   bool need = false;
+   for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+      const VkAttachmentDescription *a = &pCreateInfo->pAttachments[i];
+      if (a->loadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+          a->storeOp == VK_ATTACHMENT_STORE_OP_NONE ||
+          a->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+          a->stencilStoreOp == VK_ATTACHMENT_STORE_OP_NONE ||
+          a->initialLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+          a->finalLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+         need = true;
+         break;
+      }
+   }
+   if (!need)
+      return dev->dispatch_table.CreateRenderPass(dev->dispatch_handle, pCreateInfo, NULL, pRenderPass);
+
+   uint32_t cnt = pCreateInfo->attachmentCount;
+   VkAttachmentDescription stack_atts[16];
+   VkAttachmentDescription *atts = cnt <= 16 ? stack_atts : calloc(cnt, sizeof(*atts));
+   if (!atts)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memcpy(atts, pCreateInfo->pAttachments, cnt * sizeof(*atts));
+   for (uint32_t i = 0; i < cnt; i++) {
+      atts[i].loadOp = maleoon_sanitize_load_op(atts[i].loadOp);
+      atts[i].storeOp = maleoon_sanitize_store_op(atts[i].storeOp);
+      atts[i].stencilLoadOp = maleoon_sanitize_load_op(atts[i].stencilLoadOp);
+      atts[i].stencilStoreOp = maleoon_sanitize_store_op(atts[i].stencilStoreOp);
+      atts[i].initialLayout = maleoon_sanitize_image_layout(atts[i].initialLayout);
+      atts[i].finalLayout = maleoon_sanitize_image_layout(atts[i].finalLayout);
+   }
+   VkRenderPassCreateInfo ci = *pCreateInfo;
+   ci.pAttachments = atts;
+   VkResult r = dev->dispatch_table.CreateRenderPass(dev->dispatch_handle, &ci, NULL, pRenderPass);
+   if (atts != stack_atts)
+      free(atts);
+   return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_CreateRenderPass2(VkDevice _device,
+                          const VkRenderPassCreateInfo2 *pCreateInfo,
+                          const VkAllocationCallbacks *pAllocator,
+                          VkRenderPass *pRenderPass)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   bool need = false;
+   for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+      const VkAttachmentDescription2 *a = &pCreateInfo->pAttachments[i];
+      if (a->loadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+          a->storeOp == VK_ATTACHMENT_STORE_OP_NONE ||
+          a->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+          a->stencilStoreOp == VK_ATTACHMENT_STORE_OP_NONE ||
+          a->initialLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+          a->finalLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+         need = true;
+         break;
+      }
+   }
+   if (!need)
+      return dev->dispatch_table.CreateRenderPass2(dev->dispatch_handle, pCreateInfo, NULL, pRenderPass);
+
+   uint32_t cnt = pCreateInfo->attachmentCount;
+   VkAttachmentDescription2 stack_atts[16];
+   VkAttachmentDescription2 *atts = cnt <= 16 ? stack_atts : calloc(cnt, sizeof(*atts));
+   if (!atts)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memcpy(atts, pCreateInfo->pAttachments, cnt * sizeof(*atts));
+   for (uint32_t i = 0; i < cnt; i++) {
+      atts[i].loadOp = maleoon_sanitize_load_op(atts[i].loadOp);
+      atts[i].storeOp = maleoon_sanitize_store_op(atts[i].storeOp);
+      atts[i].stencilLoadOp = maleoon_sanitize_load_op(atts[i].stencilLoadOp);
+      atts[i].stencilStoreOp = maleoon_sanitize_store_op(atts[i].stencilStoreOp);
+      atts[i].initialLayout = maleoon_sanitize_image_layout(atts[i].initialLayout);
+      atts[i].finalLayout = maleoon_sanitize_image_layout(atts[i].finalLayout);
+   }
+   VkRenderPassCreateInfo2 ci = *pCreateInfo;
+   ci.pAttachments = atts;
+   VkResult r = dev->dispatch_table.CreateRenderPass2(dev->dispatch_handle, &ci, NULL, pRenderPass);
+   if (atts != stack_atts)
+      free(atts);
+   return r;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 maleoon_GetDeviceImageSubresourceLayout(VkDevice _device,
                                         const VkDeviceImageSubresourceInfo *pInfo,
                                         VkSubresourceLayout2 *pLayout)
 {
    memset(&pLayout->subresourceLayout, 0, sizeof(pLayout->subresourceLayout));
+   if (!pInfo || !pInfo->pCreateInfo || !pInfo->pSubresource)
+      return;
+   VkImage img = VK_NULL_HANDLE;
+   if (maleoon_CreateImage(_device, pInfo->pCreateInfo, NULL, &img) != VK_SUCCESS)
+      return;
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   dev->dispatch_table.GetImageSubresourceLayout(
+      dev->dispatch_handle, img, &pInfo->pSubresource->imageSubresource,
+      &pLayout->subresourceLayout);
+   maleoon_DestroyImage(_device, img, NULL);
 }

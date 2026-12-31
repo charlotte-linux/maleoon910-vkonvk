@@ -58,7 +58,15 @@ is_emulated_device_feature_stype(VkStructureType st)
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES ||
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES ||
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT ||
-          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES;
 }
 
 static uint32_t
@@ -300,6 +308,9 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    ENSURE_VENDOR_EXT(KHR_buffer_device_address);
    ENSURE_VENDOR_EXT(KHR_dedicated_allocation);
    ENSURE_VENDOR_EXT(KHR_image_format_list);
+   ENSURE_VENDOR_EXT(EXT_index_type_uint8);
+   ENSURE_VENDOR_EXT(EXT_global_priority);
+   ENSURE_VENDOR_EXT(EXT_global_priority_query);
 #undef ENSURE_VENDOR_EXT
 
    /* Temporarily unlink emulated feature structs from pNext (restored immediately after call) */
@@ -324,20 +335,28 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
-   /* Always enable VK_KHR_buffer_device_address on the vendor device for VS-BDA divisor/XFB */
+   /* Always enable VK_KHR_buffer_device_address (and VK_EXT_index_type_uint8) on vendor device */
    VkPhysicalDeviceVulkan12Features *v12_f = NULL;
    VkBool32 v12_orig_bda = VK_FALSE;
    VkPhysicalDeviceBufferDeviceAddressFeatures *bda_f = NULL;
    VkBool32 bda_orig = VK_FALSE;
+   VkPhysicalDeviceIndexTypeUint8Features *u8_f = NULL;
+   VkBool32 u8_orig = VK_FALSE;
    VkPhysicalDeviceBufferDeviceAddressFeatures local_bda = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
       .bufferDeviceAddress = VK_TRUE,
+   };
+   VkPhysicalDeviceIndexTypeUint8Features local_u8 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES,
+      .indexTypeUint8 = VK_TRUE,
    };
    for (VkBaseOutStructure *cur = (VkBaseOutStructure *)vendor_ci.pNext; cur; cur = cur->pNext) {
       if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
          v12_f = (VkPhysicalDeviceVulkan12Features *)cur;
       } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES) {
          bda_f = (VkPhysicalDeviceBufferDeviceAddressFeatures *)cur;
+      } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES) {
+         u8_f = (VkPhysicalDeviceIndexTypeUint8Features *)cur;
       }
    }
    if (v12_f) {
@@ -349,6 +368,15 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    } else {
       local_bda.pNext = (void *)vendor_ci.pNext;
       vendor_ci.pNext = &local_bda;
+   }
+   if (pdev->base_supported_extensions.EXT_index_type_uint8) {
+      if (u8_f) {
+         u8_orig = u8_f->indexTypeUint8;
+         u8_f->indexTypeUint8 = VK_TRUE;
+      } else {
+         local_u8.pNext = (void *)vendor_ci.pNext;
+         vendor_ci.pNext = &local_u8;
+      }
    }
 
    /* Strip emulated core features (dualSrcBlend / logicOp / textureCompressionBC) before calling vendor CreateDevice */
@@ -382,6 +410,8 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
       f2_node->features.logicOp = f2_orig_logic;
       f2_node->features.textureCompressionBC = f2_orig_bc;
    }
+   if (u8_f)
+      u8_f->indexTypeUint8 = u8_orig;
    if (v12_f)
       v12_f->bufferDeviceAddress = v12_orig_bda;
    else if (bda_f)
@@ -527,6 +557,173 @@ fail_queues:
    return vk_error(pdev, result);
 }
 
+static void
+maleoon_push_state_clear(struct maleoon_push_state *ps)
+{
+   for (uint32_t i = 0; i < ps->n_slots; i++) {
+      free(ps->slots[i].img_info);
+      free(ps->slots[i].buf_info);
+      free(ps->slots[i].texel_views);
+   }
+   memset(ps, 0, sizeof(*ps));
+}
+
+static void
+maleoon_cmd_reset_push_state(struct maleoon_cmd_buffer *cb)
+{
+   if (cb->push_state[0].n_slots || cb->push_state[0].dsl)
+      maleoon_push_state_clear(&cb->push_state[0]);
+   if (cb->push_state[1].n_slots || cb->push_state[1].dsl)
+      maleoon_push_state_clear(&cb->push_state[1]);
+   /* Zero-cost cursor reset: reuse persistently allocated descriptor sets
+    * across submissions of this command buffer (Vulkan guarantees the CB is
+    * not pending execution during Begin/Reset). */
+   for (uint32_t i = 0; i < cb->n_push_banks; i++)
+      cb->push_banks[i].cursor = 0;
+}
+
+static void
+maleoon_cmd_destroy_push_state(struct maleoon_cmd_buffer *cb)
+{
+   maleoon_push_state_clear(&cb->push_state[0]);
+   maleoon_push_state_clear(&cb->push_state[1]);
+   for (uint32_t i = 0; i < cb->n_push_banks; i++)
+      free(cb->push_banks[i].sets);
+   memset(cb->push_banks, 0, sizeof(cb->push_banks));
+   cb->n_push_banks = 0;
+   if (cb->push_pools) {
+      struct maleoon_device *dev = cb->device;
+      for (uint32_t i = 0; i < cb->n_push_pools; i++) {
+         if (cb->push_pools[i])
+            dev->dispatch_table.DestroyDescriptorPool(dev->dispatch_handle, cb->push_pools[i], NULL);
+      }
+      free(cb->push_pools);
+      cb->push_pools = NULL;
+      cb->n_push_pools = cb->cap_push_pools = cb->cur_push_pool = 0;
+   }
+}
+
+static bool
+maleoon_cmd_grow_push_bank(struct maleoon_cmd_buffer *cb, struct maleoon_push_dsl_bank *bank)
+{
+   struct maleoon_device *dev = cb->device;
+   uint32_t batch = bank->count == 0 ? 4 : (bank->count < 64 ? bank->count : 64);
+   VkDescriptorSetLayout layouts[64];
+   VkDescriptorSet new_sets[64];
+   for (uint32_t i = 0; i < batch; i++)
+      layouts[i] = bank->dsl;
+
+   VkDescriptorSetAllocateInfo ai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorSetCount = batch,
+      .pSetLayouts = layouts,
+   };
+
+   bool ok = false;
+   if (cb->cur_push_pool < cb->n_push_pools) {
+      ai.descriptorPool = cb->push_pools[cb->cur_push_pool];
+      if (dev->dispatch_table.AllocateDescriptorSets(dev->dispatch_handle, &ai, new_sets) == VK_SUCCESS)
+         ok = true;
+   }
+
+   if (!ok) {
+      static const VkDescriptorPoolSize pool_sizes[] = {
+         { VK_DESCRIPTOR_TYPE_SAMPLER,                512  },
+         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048 },
+         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          1024 },
+         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          512  },
+         { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   256  },
+         { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,   256  },
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         3072 },
+         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1024 },
+         { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,       256  },
+      };
+      VkDescriptorPoolCreateInfo pci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 512,
+         .poolSizeCount = ARRAY_SIZE(pool_sizes),
+         .pPoolSizes = pool_sizes,
+      };
+      VkDescriptorPool pool = VK_NULL_HANDLE;
+      if (dev->dispatch_table.CreateDescriptorPool(dev->dispatch_handle, &pci, NULL, &pool) != VK_SUCCESS)
+         return false;
+
+      if (cb->n_push_pools == cb->cap_push_pools) {
+         uint32_t nc = cb->cap_push_pools ? cb->cap_push_pools * 2 : 4;
+         VkDescriptorPool *np = realloc(cb->push_pools, nc * sizeof(*np));
+         if (!np) {
+            dev->dispatch_table.DestroyDescriptorPool(dev->dispatch_handle, pool, NULL);
+            return false;
+         }
+         cb->push_pools = np;
+         cb->cap_push_pools = nc;
+      }
+      cb->push_pools[cb->n_push_pools] = pool;
+      cb->cur_push_pool = cb->n_push_pools;
+      cb->n_push_pools++;
+
+      ai.descriptorPool = pool;
+      if (dev->dispatch_table.AllocateDescriptorSets(dev->dispatch_handle, &ai, new_sets) != VK_SUCCESS) {
+         /* Fallback to 1 set if a huge custom push DSL exceeds batch*pool limits */
+         batch = 1;
+         ai.descriptorSetCount = 1;
+         if (dev->dispatch_table.AllocateDescriptorSets(dev->dispatch_handle, &ai, new_sets) != VK_SUCCESS)
+            return false;
+      }
+   }
+
+   if (bank->count + batch > bank->cap) {
+      uint32_t ncap = bank->cap ? bank->cap * 2 : 16;
+      while (ncap < bank->count + batch)
+         ncap *= 2;
+      VkDescriptorSet *ns = realloc(bank->sets, ncap * sizeof(*ns));
+      if (!ns)
+         return false;
+      bank->sets = ns;
+      bank->cap = ncap;
+   }
+   memcpy(&bank->sets[bank->count], new_sets, batch * sizeof(VkDescriptorSet));
+   bank->count += batch;
+   return true;
+}
+
+static VkDescriptorSet
+maleoon_cmd_alloc_push_ds(struct maleoon_cmd_buffer *cb, VkDescriptorSetLayout dsl)
+{
+   if (!dsl)
+      return VK_NULL_HANDLE;
+
+   struct maleoon_push_dsl_bank *bank = NULL;
+   for (uint32_t i = 0; i < cb->n_push_banks; i++) {
+      if (cb->push_banks[i].dsl == dsl) {
+         bank = &cb->push_banks[i];
+         break;
+      }
+   }
+   if (!bank) {
+      if (cb->n_push_banks < MALEOON_PUSH_MAX_BANKS) {
+         bank = &cb->push_banks[cb->n_push_banks++];
+         memset(bank, 0, sizeof(*bank));
+         bank->dsl = dsl;
+      } else {
+         /* Rare fallback when >8 distinct push DSLs are used on a single CB */
+         struct maleoon_push_dsl_bank tmp = { .dsl = dsl };
+         if (!maleoon_cmd_grow_push_bank(cb, &tmp))
+            return VK_NULL_HANDLE;
+         VkDescriptorSet ds = tmp.sets[0];
+         free(tmp.sets);
+         return ds;
+      }
+   }
+
+   if (bank->cursor < bank->count)
+      return bank->sets[bank->cursor++];
+
+   if (!maleoon_cmd_grow_push_bank(cb, bank))
+      return VK_NULL_HANDLE;
+   return bank->sets[bank->cursor++];
+}
+
 VKAPI_ATTR void VKAPI_CALL
 maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 {
@@ -651,6 +848,7 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->dummy_buf_mem) dev->dispatch_table.FreeMemory(vdev, dev->dummy_buf_mem, NULL);
 
    list_for_each_entry_safe(struct maleoon_cmd_buffer, cmd, &dev->cmd_buffers, link) {
+      maleoon_cmd_destroy_push_state(cmd);
       list_del(&cmd->link);
       vk_object_free(&dev->vk, &dev->vk.alloc, cmd);
    }
@@ -771,6 +969,7 @@ maleoon_FreeCommandBuffers(VkDevice _device, VkCommandPool commandPool,
          continue;
       VK_FROM_HANDLE(maleoon_cmd_buffer, cb, pCommandBuffers[i]);
       vendor_cbs[i] = cb->dispatch_handle;
+      maleoon_cmd_destroy_push_state(cb);
       list_del(&cb->link);
       vk_object_free(&dev->vk, &dev->vk.alloc, cb);
    }
@@ -792,6 +991,7 @@ maleoon_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
    simple_mtx_lock(&dev->cmd_mutex);
    list_for_each_entry_safe(struct maleoon_cmd_buffer, cb, &dev->cmd_buffers, link) {
       if (cb->pool == commandPool) {
+         maleoon_cmd_destroy_push_state(cb);
          list_del(&cb->link);
          vk_object_free(&dev->vk, &dev->vk.alloc, cb);
       }
@@ -802,10 +1002,34 @@ maleoon_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+                         VkCommandPoolResetFlags flags)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   simple_mtx_lock(&dev->cmd_mutex);
+   list_for_each_entry(struct maleoon_cmd_buffer, cb, &dev->cmd_buffers, link) {
+      if (cb->pool == commandPool)
+         maleoon_cmd_reset_push_state(cb);
+   }
+   simple_mtx_unlock(&dev->cmd_mutex);
+   return dev->dispatch_table.ResetCommandPool(dev->dispatch_handle, commandPool, flags);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_ResetCommandBuffer(VkCommandBuffer commandBuffer,
+                           VkCommandBufferResetFlags flags)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   maleoon_cmd_reset_push_state(cb);
+   return cb->device->dispatch_table.ResetCommandBuffer(cb->dispatch_handle, flags);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
 maleoon_BeginCommandBuffer(VkCommandBuffer commandBuffer,
                            const VkCommandBufferBeginInfo *pBeginInfo)
 {
    VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   maleoon_cmd_reset_push_state(cb);
    cb->bound_gfx_pipe = VK_NULL_HANDLE;
    cb->has_bound_pipe = false;
    cb->bound_comp_pipe = VK_NULL_HANDLE;
@@ -2410,6 +2634,21 @@ maleoon_tmpl_entry_elem_size(VkDescriptorType dt)
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_CreateDescriptorSetLayout(VkDevice _device,
+                                  const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+                                  const VkAllocationCallbacks *pAllocator,
+                                  VkDescriptorSetLayout *pSetLayout)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (pCreateInfo->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) {
+      VkDescriptorSetLayoutCreateInfo ci = *pCreateInfo;
+      ci.flags &= ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
+      return dev->dispatch_table.CreateDescriptorSetLayout(dev->dispatch_handle, &ci, NULL, pSetLayout);
+   }
+   return dev->dispatch_table.CreateDescriptorSetLayout(dev->dispatch_handle, pCreateInfo, NULL, pSetLayout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
 maleoon_CreateDescriptorUpdateTemplate(
    VkDevice _device,
    const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo,
@@ -2417,10 +2656,29 @@ maleoon_CreateDescriptorUpdateTemplate(
    VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
+   VkDescriptorUpdateTemplateCreateInfo ci = *pCreateInfo;
+   bool is_push = (pCreateInfo->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS);
+   VkDescriptorSetLayout push_dsl = VK_NULL_HANDLE;
+
+   if (is_push) {
+      simple_mtx_lock(&dev->pipe_mutex);
+      struct maleoon_layout_meta *lm =
+         _mesa_hash_table_u64_search(dev->layout_map, (uint64_t)(uintptr_t)pCreateInfo->pipelineLayout);
+      if (lm && pCreateInfo->set < lm->set_count)
+         push_dsl = lm->sets[pCreateInfo->set];
+      simple_mtx_unlock(&dev->pipe_mutex);
+      if (!push_dsl)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      ci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+      ci.descriptorSetLayout = push_dsl;
+      ci.pipelineLayout = VK_NULL_HANDLE;
+      ci.set = 0;
+   }
+
    VkResult r = dev->dispatch_table.CreateDescriptorUpdateTemplate(
-      dev->dispatch_handle, pCreateInfo, NULL, pDescriptorUpdateTemplate);
+      dev->dispatch_handle, &ci, NULL, pDescriptorUpdateTemplate);
    if (r == VK_SUCCESS && pDescriptorUpdateTemplate && *pDescriptorUpdateTemplate &&
-       pCreateInfo->descriptorUpdateEntryCount) {
+       (pCreateInfo->descriptorUpdateEntryCount || is_push)) {
       size_t max_b = 0;
       for (uint32_t i = 0; i < pCreateInfo->descriptorUpdateEntryCount; i++) {
          const VkDescriptorUpdateTemplateEntry *e = &pCreateInfo->pDescriptorUpdateEntries[i];
@@ -2441,10 +2699,18 @@ maleoon_CreateDescriptorUpdateTemplate(
       if (tm) {
          tm->tmpl = *pDescriptorUpdateTemplate;
          tm->count = pCreateInfo->descriptorUpdateEntryCount;
-         tm->entries = calloc(tm->count, sizeof(VkDescriptorUpdateTemplateEntry));
-         if (tm->entries) {
-            memcpy(tm->entries, pCreateInfo->pDescriptorUpdateEntries,
-                   tm->count * sizeof(VkDescriptorUpdateTemplateEntry));
+         tm->is_push = is_push;
+         tm->push_bind_point = pCreateInfo->pipelineBindPoint;
+         tm->push_dsl = push_dsl;
+         tm->push_set = pCreateInfo->set;
+         if (tm->count) {
+            tm->entries = calloc(tm->count, sizeof(VkDescriptorUpdateTemplateEntry));
+            if (tm->entries) {
+               memcpy(tm->entries, pCreateInfo->pDescriptorUpdateEntries,
+                      tm->count * sizeof(VkDescriptorUpdateTemplateEntry));
+            }
+         }
+         if (!tm->count || tm->entries) {
             tm->max_bytes = max_b;
             simple_mtx_lock(&dev->tmpl_mutex);
             struct maleoon_tmpl_meta *old =
@@ -2520,24 +2786,17 @@ maleoon_DestroyDescriptorUpdateTemplate(VkDevice _device,
                                                        descriptorUpdateTemplate, NULL);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
-                                        VkDescriptorSet descriptorSet,
-                                        VkDescriptorUpdateTemplate descriptorUpdateTemplate,
-                                        const void *pData)
+static void
+maleoon_update_ds_with_tmpl_meta(struct maleoon_device *dev,
+                                 VkDescriptorSet descriptorSet,
+                                 VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+                                 const struct maleoon_tmpl_meta *m,
+                                 const void *pData,
+                                 bool unlock_tmpl_mtx)
 {
-   VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (!pData) {
-      dev->dispatch_table.UpdateDescriptorSetWithTemplate(
-         dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
-      return;
-   }
-
-   simple_mtx_lock(&dev->tmpl_mutex);
-   struct maleoon_tmpl_meta *m =
-      _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)descriptorUpdateTemplate);
-   if (!m || !m->max_bytes) {
-      simple_mtx_unlock(&dev->tmpl_mutex);
+   if (!pData || !m || !m->max_bytes) {
+      if (unlock_tmpl_mtx)
+         simple_mtx_unlock(&dev->tmpl_mutex);
       dev->dispatch_table.UpdateDescriptorSetWithTemplate(
          dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
       return;
@@ -2594,7 +2853,8 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
    }
 
    if (!need_patch) {
-      simple_mtx_unlock(&dev->tmpl_mutex);
+      if (unlock_tmpl_mtx)
+         simple_mtx_unlock(&dev->tmpl_mutex);
       dev->dispatch_table.UpdateDescriptorSetWithTemplate(
          dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
       return;
@@ -2603,7 +2863,8 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
    uint8_t stack_copy[1024];
    uint8_t *copy = m->max_bytes <= sizeof(stack_copy) ? stack_copy : malloc(m->max_bytes);
    if (!copy) {
-      simple_mtx_unlock(&dev->tmpl_mutex);
+      if (unlock_tmpl_mtx)
+         simple_mtx_unlock(&dev->tmpl_mutex);
       dev->dispatch_table.UpdateDescriptorSetWithTemplate(
          dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
       return;
@@ -2651,12 +2912,31 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
          }
       }
    }
-   simple_mtx_unlock(&dev->tmpl_mutex);
+   if (unlock_tmpl_mtx)
+      simple_mtx_unlock(&dev->tmpl_mutex);
 
    dev->dispatch_table.UpdateDescriptorSetWithTemplate(
       dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, copy);
    if (copy != stack_copy)
       free(copy);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
+                                        VkDescriptorSet descriptorSet,
+                                        VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+                                        const void *pData)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (!pData) {
+      dev->dispatch_table.UpdateDescriptorSetWithTemplate(
+         dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
+      return;
+   }
+   simple_mtx_lock(&dev->tmpl_mutex);
+   struct maleoon_tmpl_meta *m =
+      _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)descriptorUpdateTemplate);
+   maleoon_update_ds_with_tmpl_meta(dev, descriptorSet, descriptorUpdateTemplate, m, pData, true);
 }
 
 /* ---------------- Feedback-loop image layout sanitization on barriers & image ops ---------------- */
@@ -2996,4 +3276,279 @@ maleoon_GetDeviceImageMemoryRequirements(VkDevice _device,
    };
    dev->dispatch_table.GetImageMemoryRequirements2(dev->dispatch_handle, &req, pMemoryRequirements);
    maleoon_DestroyImage(_device, img, NULL);
+}
+
+/* ---------------- Vulkan 1.4 Core Entrypoints (map_memory2, push_descriptor, maintenance6) ---------------- */
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_MapMemory2(VkDevice _device, const VkMemoryMapInfo *pMemoryMapInfo, void **ppData)
+{
+   return maleoon_MapMemory(_device, pMemoryMapInfo->memory,
+                            pMemoryMapInfo->offset, pMemoryMapInfo->size,
+                            pMemoryMapInfo->flags, ppData);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_UnmapMemory2(VkDevice _device, const VkMemoryUnmapInfo *pMemoryUnmapInfo)
+{
+   maleoon_UnmapMemory(_device, pMemoryUnmapInfo->memory);
+   return VK_SUCCESS;
+}
+
+static VkDescriptorSetLayout
+maleoon_lookup_layout_dsl(struct maleoon_device *dev, VkPipelineLayout layout, uint32_t set)
+{
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   simple_mtx_lock(&dev->pipe_mutex);
+   struct maleoon_layout_meta *lm =
+      _mesa_hash_table_u64_search(dev->layout_map, (uint64_t)(uintptr_t)layout);
+   if (lm && set < lm->set_count)
+      dsl = lm->sets[set];
+   simple_mtx_unlock(&dev->pipe_mutex);
+   return dsl;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdPushDescriptorSet(VkCommandBuffer commandBuffer,
+                             VkPipelineBindPoint pipelineBindPoint,
+                             VkPipelineLayout layout,
+                             uint32_t set,
+                             uint32_t descriptorWriteCount,
+                             const VkWriteDescriptorSet *pDescriptorWrites)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   struct maleoon_device *dev = cb->device;
+   VkDescriptorSetLayout dsl = maleoon_lookup_layout_dsl(dev, layout, set);
+   if (!dsl)
+      return;
+
+   uint32_t bp = (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) ? 1u : 0u;
+   struct maleoon_push_state *ps = &cb->push_state[bp];
+   if (ps->dsl != dsl || ps->set != set) {
+      maleoon_push_state_clear(ps);
+      ps->dsl = dsl;
+      ps->set = set;
+   }
+
+   for (uint32_t i = 0; i < descriptorWriteCount; i++) {
+      const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
+      if (w->descriptorCount == 0)
+         continue;
+      int slot_idx = -1;
+      for (uint32_t s = 0; s < ps->n_slots; s++) {
+         if (ps->slots[s].binding == w->dstBinding &&
+             ps->slots[s].array_elem == w->dstArrayElement &&
+             ps->slots[s].count == w->descriptorCount) {
+            slot_idx = (int)s;
+            break;
+         }
+      }
+      if (slot_idx < 0) {
+         if (ps->n_slots >= MALEOON_MAX_PUSH_DESCS)
+            continue;
+         slot_idx = (int)ps->n_slots++;
+      } else {
+         free(ps->slots[slot_idx].img_info);
+         free(ps->slots[slot_idx].buf_info);
+         free(ps->slots[slot_idx].texel_views);
+         memset(&ps->slots[slot_idx], 0, sizeof(ps->slots[slot_idx]));
+      }
+      struct maleoon_push_slot *sl = &ps->slots[slot_idx];
+      sl->binding = w->dstBinding;
+      sl->array_elem = w->dstArrayElement;
+      sl->count = w->descriptorCount;
+      sl->type = w->descriptorType;
+      if ((w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+           w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+           w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+           w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) && w->pBufferInfo) {
+         sl->buf_info = calloc(w->descriptorCount, sizeof(VkDescriptorBufferInfo));
+         if (sl->buf_info)
+            memcpy(sl->buf_info, w->pBufferInfo, w->descriptorCount * sizeof(VkDescriptorBufferInfo));
+      } else if ((w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                  w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) && w->pTexelBufferView) {
+         sl->texel_views = calloc(w->descriptorCount, sizeof(VkBufferView));
+         if (sl->texel_views)
+            memcpy(sl->texel_views, w->pTexelBufferView, w->descriptorCount * sizeof(VkBufferView));
+      } else if (w->pImageInfo) {
+         sl->img_info = calloc(w->descriptorCount, sizeof(VkDescriptorImageInfo));
+         if (sl->img_info)
+            memcpy(sl->img_info, w->pImageInfo, w->descriptorCount * sizeof(VkDescriptorImageInfo));
+      }
+   }
+
+   VkDescriptorSet ds = maleoon_cmd_alloc_push_ds(cb, dsl);
+   if (!ds)
+      return;
+
+   if (ps->n_slots > 0) {
+      VkWriteDescriptorSet writes[MALEOON_MAX_PUSH_DESCS];
+      for (uint32_t s = 0; s < ps->n_slots; s++) {
+         writes[s] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = ds,
+            .dstBinding = ps->slots[s].binding,
+            .dstArrayElement = ps->slots[s].array_elem,
+            .descriptorCount = ps->slots[s].count,
+            .descriptorType = ps->slots[s].type,
+            .pImageInfo = ps->slots[s].img_info,
+            .pBufferInfo = ps->slots[s].buf_info,
+            .pTexelBufferView = ps->slots[s].texel_views,
+         };
+      }
+      maleoon_UpdateDescriptorSets(maleoon_device_to_handle(dev), ps->n_slots, writes, 0, NULL);
+   }
+
+   maleoon_CmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, set, 1, &ds, 0, NULL);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdPushDescriptorSetWithTemplate(VkCommandBuffer commandBuffer,
+                                         VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+                                         VkPipelineLayout layout,
+                                         uint32_t set,
+                                         const void *pData)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   struct maleoon_device *dev = cb->device;
+
+   VkPipelineBindPoint bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   simple_mtx_lock(&dev->tmpl_mutex);
+   struct maleoon_tmpl_meta *tm =
+      _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)descriptorUpdateTemplate);
+   if (tm && tm->is_push) {
+      bind_point = tm->push_bind_point;
+      dsl = tm->push_dsl;
+   }
+   if (!dsl) {
+      simple_mtx_unlock(&dev->tmpl_mutex);
+      dsl = maleoon_lookup_layout_dsl(dev, layout, set);
+      if (!dsl)
+         return;
+      uint32_t bp = (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) ? 1u : 0u;
+      if (cb->push_state[bp].n_slots || cb->push_state[bp].dsl)
+         maleoon_push_state_clear(&cb->push_state[bp]);
+      VkDescriptorSet ds = maleoon_cmd_alloc_push_ds(cb, dsl);
+      if (!ds)
+         return;
+      maleoon_UpdateDescriptorSetWithTemplate(maleoon_device_to_handle(dev),
+                                              ds, descriptorUpdateTemplate, pData);
+      maleoon_CmdBindDescriptorSets(commandBuffer, bind_point, layout, set, 1, &ds, 0, NULL);
+      return;
+   }
+
+   uint32_t bp = (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) ? 1u : 0u;
+   if (cb->push_state[bp].n_slots || cb->push_state[bp].dsl)
+      maleoon_push_state_clear(&cb->push_state[bp]);
+
+   VkDescriptorSet ds = maleoon_cmd_alloc_push_ds(cb, dsl);
+   if (!ds) {
+      simple_mtx_unlock(&dev->tmpl_mutex);
+      return;
+   }
+
+   maleoon_update_ds_with_tmpl_meta(dev, ds, descriptorUpdateTemplate, tm, pData, true);
+   maleoon_CmdBindDescriptorSets(commandBuffer, bind_point, layout, set, 1, &ds, 0, NULL);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer,
+                               const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
+{
+   VkShaderStageFlags sf = pBindDescriptorSetsInfo->stageFlags;
+   if (sf & VK_SHADER_STAGE_COMPUTE_BIT) {
+      maleoon_CmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    pBindDescriptorSetsInfo->layout,
+                                    pBindDescriptorSetsInfo->firstSet,
+                                    pBindDescriptorSetsInfo->descriptorSetCount,
+                                    pBindDescriptorSetsInfo->pDescriptorSets,
+                                    pBindDescriptorSetsInfo->dynamicOffsetCount,
+                                    pBindDescriptorSetsInfo->pDynamicOffsets);
+   }
+   if ((sf & VK_SHADER_STAGE_ALL_GRAPHICS) || !(sf & VK_SHADER_STAGE_COMPUTE_BIT)) {
+      maleoon_CmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    pBindDescriptorSetsInfo->layout,
+                                    pBindDescriptorSetsInfo->firstSet,
+                                    pBindDescriptorSetsInfo->descriptorSetCount,
+                                    pBindDescriptorSetsInfo->pDescriptorSets,
+                                    pBindDescriptorSetsInfo->dynamicOffsetCount,
+                                    pBindDescriptorSetsInfo->pDynamicOffsets);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdPushConstants2(VkCommandBuffer commandBuffer,
+                          const VkPushConstantsInfo *pPushConstantsInfo)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->device->dispatch_table.CmdPushConstants(cb->dispatch_handle,
+                                               pPushConstantsInfo->layout,
+                                               pPushConstantsInfo->stageFlags,
+                                               pPushConstantsInfo->offset,
+                                               pPushConstantsInfo->size,
+                                               pPushConstantsInfo->pValues);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdPushDescriptorSet2(VkCommandBuffer commandBuffer,
+                              const VkPushDescriptorSetInfo *pPushDescriptorSetInfo)
+{
+   VkShaderStageFlags sf = pPushDescriptorSetInfo->stageFlags;
+   if (sf & VK_SHADER_STAGE_COMPUTE_BIT) {
+      maleoon_CmdPushDescriptorSet(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                   pPushDescriptorSetInfo->layout,
+                                   pPushDescriptorSetInfo->set,
+                                   pPushDescriptorSetInfo->descriptorWriteCount,
+                                   pPushDescriptorSetInfo->pDescriptorWrites);
+   }
+   if ((sf & VK_SHADER_STAGE_ALL_GRAPHICS) || !(sf & VK_SHADER_STAGE_COMPUTE_BIT)) {
+      maleoon_CmdPushDescriptorSet(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                   pPushDescriptorSetInfo->layout,
+                                   pPushDescriptorSetInfo->set,
+                                   pPushDescriptorSetInfo->descriptorWriteCount,
+                                   pPushDescriptorSetInfo->pDescriptorWrites);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdPushDescriptorSetWithTemplate2(
+   VkCommandBuffer commandBuffer,
+   const VkPushDescriptorSetWithTemplateInfo *pPushDescriptorSetWithTemplateInfo)
+{
+   maleoon_CmdPushDescriptorSetWithTemplate(
+      commandBuffer,
+      pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate,
+      pPushDescriptorSetWithTemplateInfo->layout,
+      pPushDescriptorSetWithTemplateInfo->set,
+      pPushDescriptorSetWithTemplateInfo->pData);
+}
+
+/* Optional Vulkan 1.4 hostImageCopy entrypoints (hostImageCopy = VK_FALSE) */
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_CopyMemoryToImage(VkDevice device, const VkCopyMemoryToImageInfo *pCopyMemoryToImageInfo)
+{
+   (void)device; (void)pCopyMemoryToImageInfo;
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_CopyImageToMemory(VkDevice device, const VkCopyImageToMemoryInfo *pCopyImageToMemoryInfo)
+{
+   (void)device; (void)pCopyImageToMemoryInfo;
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_CopyImageToImage(VkDevice device, const VkCopyImageToImageInfo *pCopyImageToImageInfo)
+{
+   (void)device; (void)pCopyImageToImageInfo;
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_TransitionImageLayout(VkDevice device, uint32_t transitionCount,
+                              const VkHostImageLayoutTransitionInfo *pTransitions)
+{
+   (void)device; (void)transitionCount; (void)pTransitions;
+   return VK_ERROR_FEATURE_NOT_PRESENT;
 }

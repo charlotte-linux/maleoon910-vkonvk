@@ -82,7 +82,7 @@ cat > "$ICD_DIR/maleoon910_vkonvk_icd.json" << 'EOF'
     "file_format_version": "1.0.0",
     "ICD": {
         "library_path": "/usr/lib64/maleoon910-vkonvk/libvulkan_maleoon910_vkonvk.so",
-        "api_version": "1.3.250"
+        "api_version": "1.4.304"
     }
 }
 EOF
@@ -90,7 +90,7 @@ chmod 644 "$ICD_DIR/maleoon910_vkonvk_icd.json"
 
 cat > "$BIN_DIR/maleoon-zink" << 'EOF'
 #!/usr/bin/env bash
-# Launch any OpenGL / OpenGL ES / Vulkan / Wayland compositor on pure Mesa Zink + Maleoon 910 Vulkan 1.3.
+# Launch any OpenGL / OpenGL ES / Vulkan / Wayland compositor on pure Mesa Zink + Maleoon 910 Vulkan 1.4.
 set -euo pipefail
 export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/maleoon910_vkonvk_icd.json"
 export MESA_LOADER_DRIVER_OVERRIDE="zink"

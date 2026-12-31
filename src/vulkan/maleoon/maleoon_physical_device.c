@@ -47,6 +47,18 @@ const struct vk_device_extension_table maleoon_emulated_device_extensions = {
    .KHR_shader_non_semantic_info = true,
    .EXT_attachment_feedback_loop_layout = true,
    .EXT_non_seamless_cube_map = true,
+   /* Vulkan 1.4 core promoted extensions */
+   .KHR_index_type_uint8 = true,
+   .KHR_global_priority = true,
+   .KHR_line_rasterization = true,
+   .KHR_load_store_op_none = true,
+   .EXT_load_store_op_none = true,
+   .KHR_map_memory2 = true,
+   .KHR_maintenance6 = true,
+   .KHR_push_descriptor = true,
+   .KHR_shader_expect_assume = true,
+   .KHR_shader_float_controls2 = true,
+   .KHR_shader_subgroup_rotate = true,
 };
 
 /* Vendor extensions intentionally hidden (broken or unsupported under Zink/WSI) */
@@ -163,7 +175,7 @@ maleoon_enumerate_physical_devices(struct vk_instance *_instance)
 
       VkPhysicalDeviceProperties props = {0};
       pdev->dispatch_table.GetPhysicalDeviceProperties(pdev->dispatch_handle, &props);
-      pdev->api_version = VK_MAKE_API_VERSION(0, 1, 3, 250);
+      pdev->api_version = VK_MAKE_API_VERSION(0, 1, 4, 304);
       if (props.apiVersion > pdev->api_version)
          pdev->api_version = props.apiVersion;
       pdev->dispatch_table.GetPhysicalDeviceMemoryProperties(
@@ -383,6 +395,80 @@ maleoon_fill_extra_props(VkBaseOutStructure *pNext)
          tb->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
          break;
       }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
+         VkPhysicalDeviceSubgroupProperties *sp =
+            (VkPhysicalDeviceSubgroupProperties *)n;
+         sp->supportedOperations |= VK_SUBGROUP_FEATURE_ROTATE_BIT |
+                                    VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
+         VkPhysicalDeviceVulkan11Properties *p11 =
+            (VkPhysicalDeviceVulkan11Properties *)n;
+         p11->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_ROTATE_BIT |
+                                             VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES: {
+         VkPhysicalDeviceMaintenance6Properties *m6 =
+            (VkPhysicalDeviceMaintenance6Properties *)n;
+         m6->blockTexelViewCompatibleMultipleLayers = VK_FALSE;
+         m6->maxCombinedImageSamplerDescriptorCount = 1;
+         m6->fragmentShadingRateClampCombinerInputs = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES: {
+         VkPhysicalDevicePushDescriptorProperties *pd =
+            (VkPhysicalDevicePushDescriptorProperties *)n;
+         pd->maxPushDescriptors = MALEOON_MAX_PUSH_DESCS;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES: {
+         VkPhysicalDevicePipelineRobustnessProperties *pr =
+            (VkPhysicalDevicePipelineRobustnessProperties *)n;
+         pr->defaultRobustnessStorageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT;
+         pr->defaultRobustnessUniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT;
+         pr->defaultRobustnessVertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT;
+         pr->defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES: {
+         VkPhysicalDeviceHostImageCopyProperties *hic =
+            (VkPhysicalDeviceHostImageCopyProperties *)n;
+         hic->copySrcLayoutCount = 0;
+         hic->copyDstLayoutCount = 0;
+         memcpy(hic->optimalTilingLayoutUUID, "MALEOON910_OPT01", VK_UUID_SIZE);
+         hic->identicalMemoryTypeRequirements = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES: {
+         VkPhysicalDeviceVulkan14Properties *p14 =
+            (VkPhysicalDeviceVulkan14Properties *)n;
+         p14->lineSubPixelPrecisionBits = 4;
+         p14->maxVertexAttribDivisor = 0xffffffffu;
+         p14->supportsNonZeroFirstInstance = VK_TRUE;
+         p14->maxPushDescriptors = MALEOON_MAX_PUSH_DESCS;
+         p14->dynamicRenderingLocalReadDepthStencilAttachments = VK_FALSE;
+         p14->dynamicRenderingLocalReadMultisampledAttachments = VK_FALSE;
+         p14->earlyFragmentMultisampleCoverageAfterSampleCounting = VK_FALSE;
+         p14->earlyFragmentSampleMaskTestBeforeSampleCounting = VK_FALSE;
+         p14->depthStencilSwizzleOneSupport = VK_FALSE;
+         p14->polygonModePointSize = VK_TRUE;
+         p14->nonStrictSinglePixelWideLinesUseParallelogram = VK_FALSE;
+         p14->nonStrictWideLinesUseParallelogram = VK_FALSE;
+         p14->blockTexelViewCompatibleMultipleLayers = VK_FALSE;
+         p14->maxCombinedImageSamplerDescriptorCount = 1;
+         p14->fragmentShadingRateClampCombinerInputs = VK_FALSE;
+         p14->defaultRobustnessStorageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT;
+         p14->defaultRobustnessUniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT;
+         p14->defaultRobustnessVertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT;
+         p14->defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT;
+         p14->copySrcLayoutCount = 0;
+         p14->copyDstLayoutCount = 0;
+         memcpy(p14->optimalTilingLayoutUUID, "MALEOON910_OPT01", VK_UUID_SIZE);
+         p14->identicalMemoryTypeRequirements = VK_FALSE;
+         break;
+      }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
          VkPhysicalDeviceVulkan13Properties *p13 =
             (VkPhysicalDeviceVulkan13Properties *)n;
@@ -562,6 +648,87 @@ maleoon_fill_extra_features(const struct maleoon_physical_device *pdev,
             (VkPhysicalDeviceSubgroupSizeControlFeatures *)n;
          ss->subgroupSizeControl = VK_TRUE;
          ss->computeFullSubgroups = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES: {
+         VkPhysicalDeviceMaintenance6Features *m6 =
+            (VkPhysicalDeviceMaintenance6Features *)n;
+         m6->maintenance6 = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES: {
+         VkPhysicalDeviceShaderSubgroupRotateFeatures *sr =
+            (VkPhysicalDeviceShaderSubgroupRotateFeatures *)n;
+         sr->shaderSubgroupRotate = VK_TRUE;
+         sr->shaderSubgroupRotateClustered = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES: {
+         VkPhysicalDeviceShaderFloatControls2Features *fc =
+            (VkPhysicalDeviceShaderFloatControls2Features *)n;
+         fc->shaderFloatControls2 = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES: {
+         VkPhysicalDeviceShaderExpectAssumeFeatures *ea =
+            (VkPhysicalDeviceShaderExpectAssumeFeatures *)n;
+         ea->shaderExpectAssume = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES: {
+         VkPhysicalDeviceIndexTypeUint8Features *u8 =
+            (VkPhysicalDeviceIndexTypeUint8Features *)n;
+         u8->indexTypeUint8 = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES: {
+         VkPhysicalDeviceGlobalPriorityQueryFeatures *gp =
+            (VkPhysicalDeviceGlobalPriorityQueryFeatures *)n;
+         gp->globalPriorityQuery = VK_TRUE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES: {
+         VkPhysicalDeviceHostImageCopyFeatures *hic =
+            (VkPhysicalDeviceHostImageCopyFeatures *)n;
+         hic->hostImageCopy = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES: {
+         VkPhysicalDevicePipelineProtectedAccessFeatures *ppa =
+            (VkPhysicalDevicePipelineProtectedAccessFeatures *)n;
+         ppa->pipelineProtectedAccess = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES: {
+         VkPhysicalDevicePipelineRobustnessFeatures *pr =
+            (VkPhysicalDevicePipelineRobustnessFeatures *)n;
+         pr->pipelineRobustness = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES: {
+         VkPhysicalDeviceVulkan14Features *f14 =
+            (VkPhysicalDeviceVulkan14Features *)n;
+         f14->globalPriorityQuery = VK_TRUE;
+         f14->shaderSubgroupRotate = VK_TRUE;
+         f14->shaderSubgroupRotateClustered = VK_TRUE;
+         f14->shaderFloatControls2 = VK_TRUE;
+         f14->shaderExpectAssume = VK_TRUE;
+         f14->rectangularLines = VK_TRUE;
+         f14->bresenhamLines = VK_TRUE;
+         f14->smoothLines = VK_FALSE;
+         f14->stippledRectangularLines = VK_FALSE;
+         f14->stippledBresenhamLines = VK_TRUE;
+         f14->stippledSmoothLines = VK_FALSE;
+         f14->vertexAttributeInstanceRateDivisor = VK_TRUE;
+         f14->vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
+         f14->indexTypeUint8 = VK_TRUE;
+         f14->dynamicRenderingLocalRead = VK_TRUE;
+         f14->maintenance5 = VK_TRUE;
+         f14->maintenance6 = VK_TRUE;
+         f14->pipelineProtectedAccess = VK_FALSE;
+         f14->pipelineRobustness = VK_FALSE;
+         f14->hostImageCopy = VK_FALSE;
+         f14->pushDescriptor = VK_TRUE;
          break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {

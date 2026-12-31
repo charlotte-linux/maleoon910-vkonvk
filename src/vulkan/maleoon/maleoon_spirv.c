@@ -67,6 +67,7 @@ enum {
    SpvOpVectorShuffle          = 79,
    SpvOpCompositeConstruct     = 80,
    SpvOpCompositeExtract       = 81,
+   SpvOpCopyObject             = 83,
    SpvOpImageSampleImplicitLod = 87,
    SpvOpImageSampleExplicitLod = 88,
    SpvOpImageSampleProjImplicitLod = 91,
@@ -89,6 +90,7 @@ enum {
    SpvOpFMul                   = 133,
    SpvOpUDiv                   = 134,
    SpvOpFDiv                   = 136,
+   SpvOpUMod                   = 137,
    SpvOpVectorTimesScalar      = 142,
    SpvOpSelect                 = 169,
    SpvOpIEqual                 = 170,
@@ -116,6 +118,10 @@ enum {
    SpvOpModuleProcessed        = 330,
    SpvOpExecutionModeId        = 331,
    SpvOpDecorateId             = 332,
+   SpvOpGroupNonUniformShuffle = 345,
+   SpvOpGroupNonUniformRotateKHR = 4431,
+   SpvOpAssumeTrueKHR          = 5630,
+   SpvOpExpectKHR              = 5631,
    SpvOpDecorateString         = 5632,
    SpvOpMemberDecorateString   = 5633,
 
@@ -136,6 +142,7 @@ enum {
 
    /* Execution Modes */
    SpvExecModeXfb              = 11,
+   SpvExecModeFPFastMathDefault = 6028,
 
    /* Addressing / Memory Models */
    SpvAddrLogical              = 0,
@@ -161,7 +168,11 @@ enum {
    SpvCapStorageBufArrDynIdx   = 30,
    SpvCapInputAttachment       = 40,
    SpvCapTransformFeedback     = 53,
+   SpvCapGroupNonUniformShuffle = 65,
    SpvCapPhysStorageBufAddr    = 5347,
+   SpvCapExpectAssumeKHR       = 5629,
+   SpvCapGroupNonUniformRotateKHR = 6026,
+   SpvCapFloatControls2        = 6029,
 
    /* Decorations */
    SpvDecBlock                 = 2,
@@ -176,6 +187,7 @@ enum {
    SpvDecOffset                = 35,
    SpvDecXfbBuffer             = 36,
    SpvDecXfbStride             = 37,
+   SpvDecFPFastMathMode        = 40,
    SpvDecInputAttachmentIndex  = 43,
 
    /* BuiltIns */
@@ -183,6 +195,8 @@ enum {
    SpvBuiltInPointSize         = 1,
    SpvBuiltInClipDistance      = 3,
    SpvBuiltInCullDistance      = 4,
+   SpvBuiltInSubgroupSize      = 36,
+   SpvBuiltInSubgroupLocalInvocationId = 41,
    SpvBuiltInVertexIndex       = 42,
    SpvBuiltInInstanceIndex     = 43,
 };
@@ -1425,6 +1439,196 @@ mod_fix_single_nonzero_tex_channel(struct spv_mod *m)
    return true;
 }
 
+/* Lower Vulkan 1.4 subgroup rotate (OpGroupNonUniformRotateKHR) to native
+ * OpGroupNonUniformShuffle using SubgroupLocalInvocationId and SubgroupSize:
+ *   Unclustered (wc == 6): idx = (lid + delta) & (sg_size - 1)
+ *   Clustered   (wc == 7): mask = cluster_size - 1
+ *                          idx = (lid & ~mask) | ((lid + delta) & mask)
+ * Both formulas are exact for all power-of-2 sizes (including negative deltas). */
+static uint32_t
+mod_lookup_val_type(const struct spv_mod *m, uint32_t id)
+{
+   for (size_t i = 0; i < m->types.len; ) {
+      uint32_t wc = m->types.w[i] >> 16;
+      uint32_t op = m->types.w[i] & 0xffffu;
+      if (wc >= 3 && (op == SpvOpConstant || op == SpvOpConstantNull ||
+                      op == SpvOpUndef || op == SpvOpVariable ||
+                      op == 50 /* SpecConstant */ || op == 52 /* SpecConstantOp */)) {
+         if (m->types.w[i + 2] == id)
+            return m->types.w[i + 1];
+      }
+      i += wc ? wc : 1;
+   }
+   for (size_t i = 0; i < m->funcs.len; ) {
+      uint32_t wc = m->funcs.w[i] >> 16;
+      uint32_t op = m->funcs.w[i] & 0xffffu;
+      if (wc >= 3 && op != SpvOpStore && op != SpvOpBranch &&
+          op != SpvOpBranchConditional && op != SpvOpSelectionMerge &&
+          op != SpvOpReturn && op != SpvOpLabel && op != SpvOpLine &&
+          op != SpvOpNoLine && op != SpvOpFunctionEnd && op != SpvOpCopyMemory) {
+         if (m->funcs.w[i + 2] == id)
+            return m->funcs.w[i + 1];
+      }
+      i += wc ? wc : 1;
+   }
+   return 0;
+}
+
+static uint32_t
+mod_find_or_add_builtin_u32_var(struct spv_mod *m, uint32_t builtin_id,
+                                uint32_t t_u32, uint32_t *out_pointee_ty)
+{
+   for (size_t i = 0; i < m->types.len; ) {
+      uint32_t wc = m->types.w[i] >> 16;
+      uint32_t op = m->types.w[i] & 0xffffu;
+      if (op == SpvOpVariable && wc >= 4 && m->types.w[i + 3] == SpvSCInput) {
+         uint32_t var_id = m->types.w[i + 2];
+         uint32_t bi = 0xffffffffu;
+         if (mod_get_var_dec_u32(m, var_id, SpvDecBuiltIn, &bi) && bi == builtin_id) {
+            uint32_t pop = 0, psc = 0, pty = t_u32;
+            lookup_type_info(m, m->types.w[i + 1], &pop, &psc, &pty);
+            *out_pointee_ty = pty;
+            return var_id;
+         }
+      }
+      i += wc ? wc : 1;
+   }
+   uint32_t ptr_ty = mod_find_or_add_ptr(m, SpvSCInput, t_u32);
+   uint32_t var_id = mod_new_id(m);
+   sb_emit(&m->types, SpvOpVariable, 4, ptr_ty, var_id, SpvSCInput);
+   sb_emit(&m->annots, SpvOpDecorate, 4, var_id, SpvDecBuiltIn, builtin_id);
+   mod_entry_replace_interfaces(m, NULL, 0, &var_id, 1);
+   *out_pointee_ty = t_u32;
+   return var_id;
+}
+
+static bool
+mod_lower_subgroup_rotate(struct spv_mod *m)
+{
+   bool has_unclustered = false;
+   bool has_any = false;
+   for (size_t i = 0; i < m->funcs.len; ) {
+      uint32_t wc = m->funcs.w[i] >> 16;
+      uint32_t op = m->funcs.w[i] & 0xffffu;
+      if (op == SpvOpGroupNonUniformRotateKHR && (wc == 6 || wc == 7)) {
+         has_any = true;
+         if (wc == 6)
+            has_unclustered = true;
+      }
+      i += wc ? wc : 1;
+   }
+
+   /* Replace GroupNonUniformRotateKHR capability with GroupNonUniformShuffle */
+   bool cap_changed = false;
+   bool has_shuf = mod_has_capability(m, SpvCapGroupNonUniformShuffle);
+   struct spv_buf nc = {0};
+   for (size_t i = 0; i < m->caps.len; ) {
+      uint32_t wc = m->caps.w[i] >> 16;
+      if (wc >= 2 && m->caps.w[i + 1] == SpvCapGroupNonUniformRotateKHR) {
+         cap_changed = true;
+         if (!has_shuf) {
+            sb_emit(&nc, SpvOpCapability, 2, SpvCapGroupNonUniformShuffle);
+            has_shuf = true;
+         }
+      } else {
+         sb_append(&nc, &m->caps.w[i], wc);
+      }
+      i += wc ? wc : 1;
+   }
+   sb_free(&m->caps);
+   m->caps = nc;
+
+   if (!has_any)
+      return cap_changed;
+
+   if (!has_shuf)
+      mod_ensure_capability(m, SpvCapGroupNonUniformShuffle);
+
+   uint32_t t_u32 = mod_find_type_int(m, 32, 0, true);
+   uint32_t c_u1 = mod_find_const_u32(m, t_u32, 1u, true);
+   uint32_t lid_ty = t_u32;
+   uint32_t v_lid = mod_find_or_add_builtin_u32_var(m, SpvBuiltInSubgroupLocalInvocationId, t_u32, &lid_ty);
+   uint32_t sg_ty = t_u32;
+   uint32_t v_sg = has_unclustered
+                      ? mod_find_or_add_builtin_u32_var(m, SpvBuiltInSubgroupSize, t_u32, &sg_ty)
+                      : 0;
+
+   struct spv_buf nf = {0};
+   for (size_t i = 0; i < m->funcs.len; ) {
+      uint32_t wc = m->funcs.w[i] >> 16;
+      uint32_t op = m->funcs.w[i] & 0xffffu;
+      if (op == SpvOpGroupNonUniformRotateKHR && (wc == 6 || wc == 7)) {
+         uint32_t res_ty = m->funcs.w[i + 1];
+         uint32_t res_id = m->funcs.w[i + 2];
+         uint32_t scope = m->funcs.w[i + 3];
+         uint32_t val = m->funcs.w[i + 4];
+         uint32_t delta = m->funcs.w[i + 5];
+
+         /* Ensure delta is u32 */
+         uint32_t delta_ty = mod_lookup_val_type(m, delta);
+         uint32_t delta_u32 = delta;
+         if (delta_ty && delta_ty != t_u32) {
+            delta_u32 = mod_new_id(m);
+            sb_emit(&nf, SpvOpBitcast, 4, t_u32, delta_u32, delta);
+         }
+
+         /* Load SubgroupLocalInvocationId as u32 */
+         uint32_t lid_raw = mod_new_id(m);
+         sb_emit(&nf, SpvOpLoad, 4, lid_ty, lid_raw, v_lid);
+         uint32_t lid_u32 = lid_raw;
+         if (lid_ty != t_u32) {
+            lid_u32 = mod_new_id(m);
+            sb_emit(&nf, SpvOpBitcast, 4, t_u32, lid_u32, lid_raw);
+         }
+
+         uint32_t sum_id = mod_new_id(m);
+         sb_emit(&nf, SpvOpIAdd, 5, t_u32, sum_id, lid_u32, delta_u32);
+
+         uint32_t idx_id = 0;
+         if (wc == 6) {
+            uint32_t sg_raw = mod_new_id(m);
+            sb_emit(&nf, SpvOpLoad, 4, sg_ty, sg_raw, v_sg);
+            uint32_t sg_u32 = sg_raw;
+            if (sg_ty != t_u32) {
+               sg_u32 = mod_new_id(m);
+               sb_emit(&nf, SpvOpBitcast, 4, t_u32, sg_u32, sg_raw);
+            }
+            uint32_t mask_id = mod_new_id(m);
+            sb_emit(&nf, SpvOpISub, 5, t_u32, mask_id, sg_u32, c_u1);
+            idx_id = mod_new_id(m);
+            sb_emit(&nf, SpvOpBitwiseAnd, 5, t_u32, idx_id, sum_id, mask_id);
+         } else {
+            uint32_t csize = m->funcs.w[i + 6];
+            uint32_t csize_ty = mod_lookup_val_type(m, csize);
+            uint32_t csize_u32 = csize;
+            if (csize_ty && csize_ty != t_u32) {
+               csize_u32 = mod_new_id(m);
+               sb_emit(&nf, SpvOpBitcast, 4, t_u32, csize_u32, csize);
+            }
+            uint32_t mask_id = mod_new_id(m);
+            sb_emit(&nf, SpvOpISub, 5, t_u32, mask_id, csize_u32, c_u1);
+            uint32_t not_mask_id = mod_new_id(m);
+            sb_emit(&nf, SpvOpNot, 4, t_u32, not_mask_id, mask_id);
+            uint32_t base_id = mod_new_id(m);
+            sb_emit(&nf, SpvOpBitwiseAnd, 5, t_u32, base_id, lid_u32, not_mask_id);
+            uint32_t off_id = mod_new_id(m);
+            sb_emit(&nf, SpvOpBitwiseAnd, 5, t_u32, off_id, sum_id, mask_id);
+            idx_id = mod_new_id(m);
+            sb_emit(&nf, SpvOpBitwiseOr, 5, t_u32, idx_id, base_id, off_id);
+         }
+
+         sb_emit(&nf, SpvOpGroupNonUniformShuffle, 6, res_ty, res_id, scope, val, idx_id);
+         i += wc;
+         continue;
+      }
+      sb_append(&nf, &m->funcs.w[i], wc);
+      i += wc ? wc : 1;
+   }
+   sb_free(&m->funcs);
+   m->funcs = nf;
+   return true;
+}
+
 bool
 maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
                           bool strip_index0,
@@ -1441,12 +1645,29 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
    bool is_compute = false;
    bool has_opname = false;
    bool has_tex_op = false;
+   bool has_vk14_spv = false;
+   bool has_sg_rotate = false;
    for (size_t i = 5; i < nwords; ) {
       uint32_t wc = words[i] >> 16;
       uint32_t op = words[i] & 0xffffu;
       if (wc == 0 || i + wc > nwords) break;
-      if (op == SpvOpCapability && wc >= 2 && words[i + 1] == SpvCapStorageBufArrDynIdx)
-         has_ssbo_dyn_cap = true;
+      if (op == SpvOpCapability && wc >= 2) {
+         if (words[i + 1] == SpvCapStorageBufArrDynIdx)
+            has_ssbo_dyn_cap = true;
+         else if (words[i + 1] == SpvCapExpectAssumeKHR ||
+                  words[i + 1] == SpvCapFloatControls2)
+            has_vk14_spv = true;
+         else if (words[i + 1] == SpvCapGroupNonUniformRotateKHR)
+            has_sg_rotate = true;
+      }
+      if (op == SpvOpExecutionMode && wc >= 3 && words[i + 2] == SpvExecModeFPFastMathDefault)
+         has_vk14_spv = true;
+      if (op == SpvOpDecorate && wc >= 3 && words[i + 2] == SpvDecFPFastMathMode)
+         has_vk14_spv = true;
+      if (op == SpvOpAssumeTrueKHR || op == SpvOpExpectKHR)
+         has_vk14_spv = true;
+      if (op == SpvOpGroupNonUniformRotateKHR)
+         has_sg_rotate = true;
       if (op == SpvOpEntryPoint && wc >= 4 && words[i + 1] == SpvExecGLCompute)
          is_compute = true;
       if (op == SpvOpName || op == SpvOpMemberName)
@@ -1456,7 +1677,7 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
       i += wc;
    }
    bool strip_cs_ssbo_cap = is_compute && has_ssbo_dyn_cap;
-   bool need_spv14_lower = (nwords >= 5 && words[1] > 0x00010400u);
+   bool need_spv14_lower = (nwords >= 5 && words[1] > 0x00010400u) || has_vk14_spv || has_sg_rotate;
    if (!need_spv14_lower) {
       for (size_t i = 5; i < nwords; ) {
          uint32_t wc = words[i] >> 16;
@@ -1470,7 +1691,8 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
       }
    }
 
-   if (!strip_dual_fallback && !need_pv && !strip_cs_ssbo_cap && !has_opname && !need_spv14_lower && !has_tex_op)
+   if (!strip_dual_fallback && !need_pv && !strip_cs_ssbo_cap && !has_opname &&
+       !need_spv14_lower && !has_tex_op && !has_vk14_spv && !has_sg_rotate)
       return true;
 
    struct spv_mod m;
@@ -1479,9 +1701,8 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
 
    bool changed = false;
 
-   /* Lower SPIR-V 1.5/1.6 (emitted under Vulkan 1.3) to SPIR-V 1.4 for BiSheng:
-    * rewrite OpTerminateInvocation / OpDemoteToHelperInvocation -> OpKill and
-    * drop SPIR-V 1.6-only extensions that BiSheng's LLVM backend cannot select. */
+   /* Lower SPIR-V 1.5/1.6 and Vulkan 1.4 shader features (expect_assume,
+    * float_controls2, subgroup_rotate) to SPIR-V 1.4 for BiSheng. */
    if (need_spv14_lower) {
       if (m.header[1] > 0x00010400u) {
          m.header[1] = 0x00010400u;
@@ -1493,7 +1714,10 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
          const char *s = (wc >= 2) ? (const char *)&m.exts.w[i + 1] : "";
          if (strcmp(s, "SPV_KHR_terminate_invocation") == 0 ||
              strcmp(s, "SPV_EXT_demote_to_helper_invocation") == 0 ||
-             strcmp(s, "SPV_KHR_non_semantic_info") == 0) {
+             strcmp(s, "SPV_KHR_non_semantic_info") == 0 ||
+             strcmp(s, "SPV_KHR_expect_assume") == 0 ||
+             strcmp(s, "SPV_KHR_float_controls2") == 0 ||
+             strcmp(s, "SPV_KHR_group_non_uniform_rotate") == 0) {
             changed = true;
          } else {
             sb_append(&ne, &m.exts.w[i], wc);
@@ -1503,16 +1727,85 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
       sb_free(&m.exts);
       m.exts = ne;
 
+      if (has_vk14_spv) {
+         struct spv_buf nc = {0};
+         for (size_t i = 0; i < m.caps.len; ) {
+            uint32_t wc = m.caps.w[i] >> 16;
+            if (wc >= 2 && (m.caps.w[i + 1] == SpvCapExpectAssumeKHR ||
+                            m.caps.w[i + 1] == SpvCapFloatControls2)) {
+               changed = true;
+            } else {
+               sb_append(&nc, &m.caps.w[i], wc);
+            }
+            i += wc ? wc : 1;
+         }
+         sb_free(&m.caps);
+         m.caps = nc;
+
+         struct spv_buf nm = {0};
+         for (size_t i = 0; i < m.modes.len; ) {
+            uint32_t wc = m.modes.w[i] >> 16;
+            uint32_t op = m.modes.w[i] & 0xffffu;
+            if ((op == SpvOpExecutionMode || op == SpvOpExecutionModeId) &&
+                wc >= 3 && m.modes.w[i + 2] == SpvExecModeFPFastMathDefault) {
+               changed = true;
+            } else {
+               sb_append(&nm, &m.modes.w[i], wc);
+            }
+            i += wc ? wc : 1;
+         }
+         sb_free(&m.modes);
+         m.modes = nm;
+
+         struct spv_buf na = {0};
+         for (size_t i = 0; i < m.annots.len; ) {
+            uint32_t wc = m.annots.w[i] >> 16;
+            uint32_t op = m.annots.w[i] & 0xffffu;
+            if ((op == SpvOpDecorate || op == SpvOpDecorateId) &&
+                wc >= 3 && m.annots.w[i + 2] == SpvDecFPFastMathMode) {
+               changed = true;
+            } else {
+               sb_append(&na, &m.annots.w[i], wc);
+            }
+            i += wc ? wc : 1;
+         }
+         sb_free(&m.annots);
+         m.annots = na;
+      }
+
+      struct spv_buf nf = {0};
+      bool func_rewrote = false;
       for (size_t i = 0; i < m.funcs.len; ) {
          uint32_t wc = m.funcs.w[i] >> 16;
          uint32_t op = m.funcs.w[i] & 0xffffu;
          if ((op == SpvOpTerminateInvocation || op == SpvOpDemoteToHelperInvoc) && wc == 1) {
-            m.funcs.w[i] = (1u << 16) | SpvOpKill;
+            sb_push(&nf, (1u << 16) | SpvOpKill);
+            func_rewrote = true;
             changed = true;
+         } else if (op == SpvOpAssumeTrueKHR) {
+            /* Optimization hint only — drop cleanly */
+            func_rewrote = true;
+            changed = true;
+         } else if (op == SpvOpExpectKHR && wc == 5) {
+            /* OpExpectKHR %ty %res %val %expected -> OpCopyObject %ty %res %val */
+            sb_emit(&nf, SpvOpCopyObject, 4, m.funcs.w[i + 1], m.funcs.w[i + 2], m.funcs.w[i + 3]);
+            func_rewrote = true;
+            changed = true;
+         } else {
+            sb_append(&nf, &m.funcs.w[i], wc);
          }
          i += wc ? wc : 1;
       }
+      if (func_rewrote) {
+         sb_free(&m.funcs);
+         m.funcs = nf;
+      } else {
+         sb_free(&nf);
+      }
    }
+
+   if (has_sg_rotate)
+      changed |= mod_lower_subgroup_rotate(&m);
 
    /* BiSheng's SPIR-V frontend keys internal symbols by OpName string rather than
     * SPIR-V ID, causing silent aliasing/corruption whenever Mesa NIR emits duplicate

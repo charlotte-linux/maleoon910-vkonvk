@@ -41,6 +41,7 @@ extern "C" {
 #define MALEOON_AUX_SLOT_ALIGN 512u
 #define MALEOON_FAKE_QPOOL_TAG 0x4d414c5100000000ULL
 #define MALEOON_MAX_TBDR_DS    512
+#define MALEOON_MAX_PUSH_DESCS 32
 
 static inline VkImageLayout
 maleoon_sanitize_image_layout(VkImageLayout layout)
@@ -48,6 +49,18 @@ maleoon_sanitize_image_layout(VkImageLayout layout)
    if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
       return VK_IMAGE_LAYOUT_GENERAL;
    return layout;
+}
+
+static inline VkAttachmentLoadOp
+maleoon_sanitize_load_op(VkAttachmentLoadOp op)
+{
+   return (op == VK_ATTACHMENT_LOAD_OP_NONE) ? VK_ATTACHMENT_LOAD_OP_LOAD : op;
+}
+
+static inline VkAttachmentStoreOp
+maleoon_sanitize_store_op(VkAttachmentStoreOp op)
+{
+   return (op == VK_ATTACHMENT_STORE_OP_NONE) ? VK_ATTACHMENT_STORE_OP_STORE : op;
 }
 
 bool maleoon_debug_enabled(void);
@@ -134,12 +147,48 @@ struct maleoon_qpool_meta {
    uint64_t *generated;
 };
 
+struct maleoon_push_slot {
+   uint32_t binding;
+   uint32_t array_elem;
+   uint32_t count;
+   VkDescriptorType type;
+   VkDescriptorImageInfo *img_info;
+   VkDescriptorBufferInfo *buf_info;
+   VkBufferView *texel_views;
+};
+
+struct maleoon_push_state {
+   VkDescriptorSetLayout dsl;
+   uint32_t set;
+   struct maleoon_push_slot slots[MALEOON_MAX_PUSH_DESCS];
+   uint32_t n_slots;
+};
+
+#define MALEOON_PUSH_MAX_BANKS 8
+
+struct maleoon_push_dsl_bank {
+   VkDescriptorSetLayout dsl;
+   VkDescriptorSet *sets;
+   uint32_t count;
+   uint32_t cap;
+   uint32_t cursor;
+};
+
 struct maleoon_cmd_buffer {
    struct vk_object_base base;
    struct maleoon_device *device;
    VkCommandPool pool;
    VkCommandBuffer dispatch_handle;
    struct list_head link;
+
+   /* Per-command-buffer persistent VK_KHR_push_descriptor pools & per-DSL set banks */
+   VkDescriptorPool *push_pools;
+   uint32_t n_push_pools;
+   uint32_t cap_push_pools;
+   uint32_t cur_push_pool;
+   struct maleoon_push_dsl_bank push_banks[MALEOON_PUSH_MAX_BANKS];
+   uint32_t n_push_banks;
+   struct maleoon_push_state push_state[2]; /* 0 = graphics, 1 = compute */
 
    /* Active graphics draw / divisor / XFB / TBDR state */
    VkPipeline bound_gfx_pipe;
@@ -248,6 +297,10 @@ struct maleoon_tmpl_meta {
    uint32_t count;
    VkDescriptorUpdateTemplateEntry *entries;
    size_t max_bytes;
+   bool is_push;
+   VkPipelineBindPoint push_bind_point;
+   VkDescriptorSetLayout push_dsl;
+   uint32_t push_set;
 };
 
 struct maleoon_tbdr_ds_entry {
