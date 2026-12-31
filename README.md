@@ -46,6 +46,16 @@ Open-source single-file **Vulkan 1.4-on-Vulkan 1.2** Mesa ICD wrapper for Huawei
 
 ---
 
+## 前置依赖
+
+运行前需要系统中已就绪以下底层组件（无需安装 `maleoon910-wayland-compat`）：
+
+1. **内核与 GPU 内核驱动**：主线内核 [charlotte-linux/linux-kirin9000c-lts](https://github.com/charlotte-linux/linux-kirin9000c-lts) + [charlotte-linux/kirin9000c-hvgr-dkms](https://github.com/charlotte-linux/kirin9000c-hvgr-dkms)（提供 `/dev/hvgr0` 与 `hisi-dpu`）。
+2. **原厂 GPU 固件与用户态库**：使用 [charlotte-linux/maleoon910-firmware-extractor](https://github.com/charlotte-linux/maleoon910-firmware-extractor) 从你本人合法拥有的麒麟 9000C 原厂系统中本地提取并安装 `jmcp_riscv_cf.bin`、`libhvgr.so`、`libbishenggpucompiler_v200.so.15` 与 `/dev/hvgr0` udev 规则（若此前已安装过 `maleoon910-wayland-compat`，系统里已存在 `/usr/lib64/maleoon910/`，可直接跳过提取）。
+3. **发行版原版 Mesa 与基础构建工具**：Mesa ≥ 25.0（含 Zink）、`meson`、`ninja`、`gcc`、`g++`、`python3`、`python3-mako`、`glslang`、`spirv-tools-devel`、`libdrm-devel`、`wayland-devel`。
+
+---
+
 ## 快速构建与测试
 
 ```bash
