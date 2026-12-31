@@ -1,7 +1,7 @@
 Name:           maleoon910-vkonvk
-Version:        0.3.0
+Version:        0.4.0
 Release:        1%{?dist}
-Summary:        Open-source Vulkan 1.3 ICD wrapper for HiSilicon Maleoon 910 (Mesa Zink)
+Summary:        Open-source Vulkan 1.4 ICD wrapper for HiSilicon Maleoon 910 (Mesa Zink)
 
 License:        MIT
 URL:            https://github.com/charlotte-linux/maleoon910-vkonvk
@@ -13,11 +13,12 @@ Requires:       vulkan-loader
 Requires:       python3
 
 %description
-Single-file Vulkan 1.3 on Vulkan 1.2 ICD (libvulkan_maleoon910_vkonvk.so) for
+Single-file Vulkan 1.4 on Vulkan 1.2 ICD (libvulkan_maleoon910_vkonvk.so) for
 Huawei HiSilicon Maleoon 910 (Kirin 9000C / hvgr_v200). Enables upstream Mesa
-WSI/Kopper, native hardware EDS1/EDS2, GPU Compute BC1-BC7 texture decoding,
-and full Mesa Zink OpenGL ES 3.2 + OpenGL 4.0 Core/Compatibility support
-without modifying or redistributing proprietary vendor libraries.
+WSI/Kopper, hardware DMA-BUF sync_file implicit sync, native hardware EDS1/EDS2,
+GPU Compute BC1-BC7 texture decoding, full Vulkan 1.4 core conformance, and
+pure Mesa Zink OpenGL ES 3.2 + OpenGL 4.0 Core/Compatibility support without
+modifying or redistributing proprietary vendor libraries.
 
 %install
 install -d %{buildroot}%{_libdir}/maleoon910-vkonvk
@@ -37,7 +38,7 @@ cat > %{buildroot}%{_datadir}/vulkan/icd.d/maleoon910_vkonvk_icd.json << 'EOF'
     "file_format_version": "1.0.0",
     "ICD": {
         "library_path": "/usr/lib64/maleoon910-vkonvk/libvulkan_maleoon910_vkonvk.so",
-        "api_version": "1.3.250"
+        "api_version": "1.4.304"
     }
 }
 EOF
@@ -87,6 +88,13 @@ fi
 /etc/ld.so.conf.d/98-maleoon910-vkonvk.conf
 
 %changelog
+* Thu Dec 31 2026 charlotte-linux <dev@charlotte-linux.org> - 0.4.0-1
+- Full Vulkan 1.4.304 core conformance (push_descriptor with persistent banks,
+  map_memory2, maintenance6, load_store_op_none, index_type_uint8,
+  expect_assume, float_controls2, subgroup_rotate).
+- Native BiSheng OPT=2 with OpImageSampleProj* lowering, Zink optimal_keys,
+  hardware CRC layouts, UMA heap cap, and bidirectional DMA-BUF sync_file bridge.
+
 * Thu Dec 31 2026 charlotte-linux <dev@charlotte-linux.org> - 0.3.0-1
 - Phase 3: Vulkan 1.3 promotion, native HW EDS1/EDS2, GPU Compute BC1-BC7,
   WSI SYNC_FD fix, SPIR-V 1.6->1.4 lowering, pure-Python DT_NEEDED wiring,

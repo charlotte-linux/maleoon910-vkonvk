@@ -1,51 +1,77 @@
 # maleoon910-vkonvk
 
-面向海思麒麟 9000C（Maleoon 910 / `hvgr_v200`）的 Mesa Vulkan-on-Vulkan 分层驱动研发仓库。
+面向海思麒麟 9000C（Maleoon 910 / `hvgr_v200`）的开源 **Vulkan 1.4-on-Vulkan 1.2** 单文件 Mesa ICD 驱动，让原生 **Mesa Zink**（OpenGL 4.0 Core/Compat + OpenGL ES 3.2）与 **Vulkan 1.4** 桌面生态直接运行在标准主线 Linux（如 Fedora 45 + KDE Plasma 6 Wayland）上，彻底摆脱专有兼容层。
 
-目标是在零硬件逆向的前提下，采用 **路线 A（基于 Mesa 26.3 `src/vulkan/wrapper` 思路构建单文件 Vulkan ICD，零 LLVM / 零 `mesa_clc` / 零 `libpoly`）**，以上游 Mesa `vk_wsi` 替换残缺原厂 WSI 解锁原生 Wayland 与 Kopper，后端通过 `RTLD_LOCAL | RTLD_DEEPBIND` 隔离调用原厂 `libhvgr.so` Vulkan 1.2 核心子集并自动应用 BiSheng FS Pass 8 `OPTIMIZATION_LEVEL=1` 驯服，内置纯 C 定点二进制 SPIR-V 变换器补齐缺失扩展，从而让原版 **Mesa Zink**（OpenGL ES 3.2 + 桌面 OpenGL 4.0 Core/Compat）及原生 Vulkan 生态稳定运行在标准 Linux 桌面上。
+Open-source single-file **Vulkan 1.4-on-Vulkan 1.2** Mesa ICD wrapper for Huawei HiSilicon **Maleoon 910** (`hvgr_v200`, Kirin 9000C), enabling pure upstream **Mesa Zink** (OpenGL 4.0 + OpenGL ES 3.2) and native **Vulkan 1.4** on mainline Linux Wayland desktops without modifying or redistributing proprietary vendor binaries.
 
-## 当前进度
+---
 
-- **Phase 0（已完成）**：完成 BiSheng 编译器驯服与 100 组着色器 + 80k-word 超大 SPIR-V + 硬件 GS 门控验证（[PHASE0-REPORT.md](docs/PHASE0-REPORT.md)）。
-- **Phase 0.5（已完成）**：实机位级验证原生 Tessellation 与 VS-BDA 读写，拍板砍掉 `libpoly` 与 Compute XFB 旁路（见 [PHASE0-REPORT.md](docs/PHASE0-REPORT.md) 第 3 节）。
-- **Phase 1（已完成）**：落地单文件 Mesa 26.3.2 ICD `libvulkan_maleoon910.so`（代码+数据 2.77 MiB，零 LLVM），打通原生 Wayland WSI（`vkcube --wsi wayland`）与 **Kopper**（`es2gears_wayland` 无需 `LIBGL_KOPPER_DISABLE=1`、无需自定义 Vulkan Layer），全量 7 组回归 100% 通过（[PHASE1-REPORT.md](docs/PHASE1-REPORT.md)）。
-- **Phase 2（已完成）**：内置纯 C 10 段 SPIR-V 二进制变换器（`maleoon_spirv.c`），落地 `OpName` 全局剥离、GS/TCS/TES `gl_PerVertex` 包装与标量 `Position` 合并、VS-BDA `vertex_attribute_divisor` / `transform_feedback`、TBDR `subpassInput` `dualSrcBlend` / `logicOp`、原生 1024 线程 Compute 与轻扩展，正式解锁 **OpenGL ES 3.2 (`GLSL ES 3.20`) + Desktop OpenGL 4.0 Core/Compat (`GLSL 4.00`)**（0 条 Zink 基础告警），8 项 Phase 2 一致性套件 **8/8 PASS**、全量 8 组回归全绿（[PHASE2-REPORT.md](docs/PHASE2-REPORT.md)）。
-- **Phase 3（已完成）**：正式升级 **Vulkan 1.3 (`1.3.250`)**（88 项设备扩展，SPIR-V 1.6→1.4 降级 + `OpTerminateInvocation -> OpKill`）；发掘并启用 `libhvgr.so` 原生硬件 **EDS1/EDS2**（5/5 硬件像素探针通过）；内置 7 条 **GPU Compute BC1–BC7** 解码管线（`textureCompressionBC`，16 种 BC 格式全覆盖，`test_vk_bc` **17/17 PASS**，Zink `glCompressedTexImage2D` 直走 GPU 硬解）；修复 Wayland WSI `GetSemaphoreFdKHR(SYNC_FD)` 兼容问题；实机通过 `glmark2-wayland --validate` **27/27**、`glmark2-es2-wayland` Score **150**（`jellyfish` 381 FPS）、`vkmark --winsys wayland` **6/6** Score **746**（`cube` 1,098 FPS），并补齐无侵入系统安装脚本与 Fedora RPM spec（[PHASE3-REPORT.md](docs/PHASE3-REPORT.md)）。
+## 核心特性
+
+- **完整 Vulkan 1.4.304 核心支持**：在闭源 Vulkan 1.2 `libhvgr.so` 之上实现全部 Vulkan 1.4 必需特性与入口（`push_descriptor` 持久化按 DSL 池复用、`map_memory2`、`maintenance5/6`、`load_store_op_none`、`index_type_uint8`、`global_priority`、`line_rasterization`、`dynamic_rendering` / `local_read`、`vertex_attribute_divisor`、`shader_expect_assume`、`shader_float_controls2`、`shader_subgroup_rotate`）。
+- **纯上游 Mesa Zink 全系统桌面**：
+  - 支持 **OpenGL 4.0 (Core / Compatibility)** 与 **OpenGL ES 3.2**，`ZINK_DEBUG=optimal_keys` 零告警。
+  - 原生 Wayland WSI / Kopper 与无侵入 `/usr/share/drirc.d/90-maleoon910-zink.conf`（基于 `kernel_driver="hisi-dpu"`），保持 `/usr/bin/kwin_wayland` 100% 原版 RPM（保留 `cap_sys_nice=ep`）。
+  - 零拷贝 CMA scanout 分配（适配无 SMMU 的 `charlotte-dpu`）+ **双向硬件 `hvgr_timeline` `sync_file` DMA-BUF 隐式同步桥接**（支持低延迟原生 `MAILBOX` 且无闪屏）。
+  - 针对非交换式 UMA 显存实施 1/3 RAM 堆上限约束，防止多进程 Wayland 桌面内存膨胀。
+- **纯 C 内置 SPIR-V 二进制变换器（`maleoon_spirv.c`）**：
+  - 全局剥离 `OpName`/`OpMemberName`（解锁原厂 BiSheng **OPT=2** 全速编译与低显存占用）。
+  - 自动修复 BiSheng 编译器缺陷：单非零纹理通道 DCE 锚定、`OpImageSampleProj*` 显式投影除法降级（根治 Qt6 次像素文字发紫）、GS/TCS/TES `gl_PerVertex` 包装与标量 `Position` 合并。
+  - VS-BDA 模拟 `vertex_attribute_divisor` / `transform_feedback`、TBDR `subpassInput` 模拟 `dualSrcBlend` / `logicOp`。
+  - SPIR-V 1.6→1.4 与 Vulkan 1.4 指令降级（`OpTerminateInvocation`、`OpAssumeTrueKHR`、`OpExpectKHR`、`FPFastMath*`、`OpGroupNonUniformRotateKHR` → 原生 `OpGroupNonUniformShuffle`）。
+- **GPU Compute BC1–BC7 硬解（`maleoon_bc.c`）**：7 条内置计算着色器管线覆盖全部 16 种 BC 格式（含 sRGB 与 HDR BC6H），`test_vk_bc` **17/17 PASS**。
+- **零 LLVM / 零闭源分发**：基于 Mesa 26.3.2 源码树构建单文件 `libvulkan_maleoon910.so`（~3 MiB），通过 `RTLD_LOCAL | RTLD_DEEPBIND` 隔离加载原厂 `libhvgr.so`，绝不修改 `/usr/lib64/maleoon910/`。
+
+---
+
+## 阶段进展与文档
+
+| 阶段 | 状态 | 关键成果 | 报告 |
+| --- | --- | --- | --- |
+| Phase 0 / 0.5 | 完成 | BiSheng 编译器探查、100 组着色器 + 80k-word 大 SPIR-V、Tessellation 与 VS-BDA 硬件门控 | [PHASE0-REPORT.md](docs/PHASE0-REPORT.md) |
+| Phase 1 | 完成 | 单文件 Mesa 26.3 ICD、原生 Wayland WSI & Kopper 打通 | [PHASE1-REPORT.md](docs/PHASE1-REPORT.md) |
+| Phase 2 | 完成 | 10 段 SPIR-V 变换器、GLES 3.2 + Desktop OpenGL 4.0 Core/Compat 解锁（8/8 PASS） | [PHASE2-REPORT.md](docs/PHASE2-REPORT.md) |
+| Phase 3 | 完成 | Vulkan 1.3、原生硬件 EDS1/EDS2、GPU Compute BC1–BC7（17/17 PASS）、RPM 打包与无侵入安装器 | [PHASE3-REPORT.md](docs/PHASE3-REPORT.md) |
+| Phase 4（桌面与 1.4） | 完成 | **完整 Vulkan 1.4.304**（`test_vk14_features` 10/10 PASS）、纯 Mesa Zink Plasma 6 Wayland 实机稳定桌面、BiSheng OPT=2 + 硬件 CRC + `optimal_keys`、双向硬件 DMA-BUF `sync_file` 隐式同步与原生 `MAILBOX` | [ROADMAP.md](docs/ROADMAP.md) |
+
+---
 
 ## 目录结构
 
-- `src/vulkan/maleoon/`：单文件 Mesa 26.3 Vulkan 1.3 ICD 源码（含 `maleoon_spirv.c` 变换器、`maleoon_bc.c` + `shaders/bc*.comp` GPU Compute BC1–BC7 解码器，MIT 许可）
-- `scripts/`：Mesa 树自动接线（`setup_mesa_tree.py`）、原厂隔离副本准备（`setup_phase0_work.py`）、开发期启动脚本（`run_zink.sh`）、无侵入系统安装器（`install_system.sh`）
+- `src/vulkan/maleoon/`：单文件 Mesa 26.3 Vulkan 1.4 ICD 源码（含 `maleoon_spirv.c` 变换器、`maleoon_bc.c` + `shaders/bc*.comp` GPU Compute BC1–BC7 解码器，MIT 许可）
+- `scripts/`：Mesa 树自动接线（`setup_mesa_tree.py`）、原厂隔离副本准备（`setup_phase0_work.py`）、开发期启动脚本（`run_zink.sh`）、原子系统安装器（`install_system.sh`）、全系统纯 Zink 切换器（`switch_system_zink.sh`）
 - `packaging/`：Fedora/RPM 打包配置（`maleoon910-vkonvk.spec`，零闭源二进制分发）
-- `phase0/`：Phase 0 / 0.5 / 2 / 3 硬件门控、BiSheng 选项垫片、BC1–BC7 16 格式测试与全量回归集
-- `docs/`：路线图与各阶段实测报告（[ROADMAP.md](docs/ROADMAP.md)、[PHASE0-REPORT.md](docs/PHASE0-REPORT.md)、[PHASE1-REPORT.md](docs/PHASE1-REPORT.md)、[PHASE2-REPORT.md](docs/PHASE2-REPORT.md)、[PHASE3-REPORT.md](docs/PHASE3-REPORT.md)）
+- `phase0/`：硬件探针、BiSheng 选项垫片、BC1–BC7 16 格式套件、Vulkan 1.4 10 项一致性套件（`test_vk14_features.c`）与 100 组着色器回归集
+- `docs/`：路线图与各阶段实测报告
 
-## 快速上手（Vulkan 1.3 + GPU BC1–BC7 + OpenGL 4.0 / GLES 3.2 + Wayland Kopper）
+---
+
+## 快速构建与测试
 
 ```bash
-# 1. 自动浅克隆 Mesa 26.3.2 到 git 忽略的 work/mesa，构建单文件 libvulkan_maleoon910.so（零 LLVM，3.02 MiB）
+# 1. 自动浅克隆 Mesa 26.3.2 到 git 忽略的 work/mesa，构建单文件 libvulkan_maleoon910.so（零 LLVM）
 make icd
 
-# 2. 运行全部 9 组 ICD 回归（含 Phase 2 GLES 3.2/GL 4.0、Phase 3 BC1–BC7 16 格式与 100 组批量压测）
+# 2. 运行全部 9 组无缓存 ICD 回归（含 GLES 3.2/GL 4.0、BC1–BC7 16 格式、Vulkan 1.4 10 项套件）
+MESA_SHADER_CACHE_DISABLE=1 make test-icd
+
+# 3. 含 100 组着色器 llvmpipe 金标准对照的完整回归
 make test-icd-full
 
-# 3. 零环境变量 hack 直接运行原生 Vulkan 1.3 与 Zink OpenGL 4.0 / GLES 3.2 Wayland 应用
+# 4. 开发期独立运行原生 Vulkan 1.4 与 Zink OpenGL 4.0 / GLES 3.2 Wayland 应用
+./scripts/run_zink.sh vulkaninfo --summary
 ./scripts/run_zink.sh eglinfo -p wayland -B
 ./scripts/run_zink.sh vkmark --winsys wayland
-./scripts/run_zink.sh glmark2-es2-wayland
+./scripts/run_zink.sh glmark2-wayland
 
-# 4. 可选：无侵入安装到系统 /usr/lib64/maleoon910-vkonvk/（绝不修改 /usr/lib64/maleoon910/）
+# 5. 无侵入原子安装到系统 /usr/lib64/maleoon910-vkonvk/（绝不修改 /usr/lib64/maleoon910/）
 sudo ./scripts/install_system.sh
 maleoon-zink eglinfo -p wayland -B
 ```
 
-### Phase 0 基线对照（可选）
-
-```bash
-make test-quick   # 快速门控测试
-make test         # 含 100 组着色器金标准对照的完整 Phase 0 测试
-```
+---
 
 ## 声明
 
 - 本仓库**不包含任何华为/海思专有闭源库二进制或固件**；所有实验与构建均在本地 git 忽略目录 `work/` 中对原厂库的只读副本操作，**绝不修改系统 `/usr/lib64/maleoon910/`**。
+- 本项目源码以 [MIT License](LICENSE) 开源发布。
