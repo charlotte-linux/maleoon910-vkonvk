@@ -323,6 +323,18 @@ struct maleoon_device {
    struct maleoon_fb_entry *fbs;
    uint32_t n_fbs;
    uint32_t cap_fbs;
+
+   /* Deferred layout destruction: libhvgr.so stores raw unrefcounted
+    * Core::DescriptorSetLayout* / PipelineLayout* pointers inside live
+    * DescriptorSets and DescriptorUpdateTemplates, causing UAF SIGSEGV when
+    * Vulkan apps (e.g. Mesa Zink multi-context plasmashell) legally destroy a
+    * layout while descriptor sets or templates created from it are still live. */
+   VkDescriptorSetLayout *deferred_dsls;
+   uint32_t n_deferred_dsls;
+   uint32_t cap_deferred_dsls;
+   VkPipelineLayout *deferred_pl_layouts;
+   uint32_t n_deferred_pl_layouts;
+   uint32_t cap_deferred_pl_layouts;
 };
 
 VK_DEFINE_HANDLE_CASTS(maleoon_device, vk.base, VkDevice,

@@ -433,17 +433,38 @@ maleoon_DestroyPipelineLayout(VkDevice _device, VkPipelineLayout pipelineLayout,
                               const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (pipelineLayout) {
-      simple_mtx_lock(&dev->state_mutex);
-      struct maleoon_layout_meta *lm =
-         _mesa_hash_table_u64_search(dev->layout_map, (uint64_t)(uintptr_t)pipelineLayout);
-      if (lm) {
-         _mesa_hash_table_u64_remove(dev->layout_map, (uint64_t)(uintptr_t)pipelineLayout);
-         free(lm);
-      }
-      simple_mtx_unlock(&dev->state_mutex);
+   if (!pipelineLayout)
+      return;
+
+   simple_mtx_lock(&dev->state_mutex);
+   struct maleoon_layout_meta *lm =
+      _mesa_hash_table_u64_search(dev->layout_map, (uint64_t)(uintptr_t)pipelineLayout);
+   if (lm) {
+      _mesa_hash_table_u64_remove(dev->layout_map, (uint64_t)(uintptr_t)pipelineLayout);
+      free(lm);
    }
-   dev->dispatch_table.DestroyPipelineLayout(dev->dispatch_handle, pipelineLayout, NULL);
+   /* Defer vendor DestroyPipelineLayout until DestroyDevice to avoid any
+    * dangling raw pointers inside live vendor pipelines or command buffers. */
+   bool dup = false;
+   for (uint32_t i = 0; i < dev->n_deferred_pl_layouts; i++) {
+      if (dev->deferred_pl_layouts[i] == pipelineLayout) {
+         dup = true;
+         break;
+      }
+   }
+   if (!dup) {
+      if (dev->n_deferred_pl_layouts == dev->cap_deferred_pl_layouts) {
+         uint32_t nc = dev->cap_deferred_pl_layouts ? dev->cap_deferred_pl_layouts * 2 : 64;
+         VkPipelineLayout *na = realloc(dev->deferred_pl_layouts, nc * sizeof(*na));
+         if (na) {
+            dev->deferred_pl_layouts = na;
+            dev->cap_deferred_pl_layouts = nc;
+         }
+      }
+      if (dev->n_deferred_pl_layouts < dev->cap_deferred_pl_layouts)
+         dev->deferred_pl_layouts[dev->n_deferred_pl_layouts++] = pipelineLayout;
+   }
+   simple_mtx_unlock(&dev->state_mutex);
 }
 
 /* ---------------- Shader Module & Pipelines (SPIR-V sanitize + VS-BDA divisor/XFB + maintenance5) ---------------- */

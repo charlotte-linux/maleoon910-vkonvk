@@ -614,6 +614,22 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       _mesa_hash_table_u64_destroy(dev->tmpl_map);
    }
 
+   for (uint32_t i = 0; i < dev->n_deferred_pl_layouts; i++) {
+      if (dev->deferred_pl_layouts[i])
+         dev->dispatch_table.DestroyPipelineLayout(vdev, dev->deferred_pl_layouts[i], NULL);
+   }
+   free(dev->deferred_pl_layouts);
+   dev->deferred_pl_layouts = NULL;
+   dev->n_deferred_pl_layouts = dev->cap_deferred_pl_layouts = 0;
+
+   for (uint32_t i = 0; i < dev->n_deferred_dsls; i++) {
+      if (dev->deferred_dsls[i])
+         dev->dispatch_table.DestroyDescriptorSetLayout(vdev, dev->deferred_dsls[i], NULL);
+   }
+   free(dev->deferred_dsls);
+   dev->deferred_dsls = NULL;
+   dev->n_deferred_dsls = dev->cap_deferred_dsls = 0;
+
    if (dev->dummy_dmabuf_fd >= 0) {
       close(dev->dummy_dmabuf_fd);
       dev->dummy_dmabuf_fd = -1;
@@ -2409,6 +2425,42 @@ maleoon_CreateDescriptorUpdateTemplate(
       }
    }
    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_DestroyDescriptorSetLayout(VkDevice _device,
+                                   VkDescriptorSetLayout descriptorSetLayout,
+                                   const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (!descriptorSetLayout)
+      return;
+
+   /* Defer actual vendor DestroyDescriptorSetLayout until DestroyDevice:
+    * libhvgr.so immediately DeleteObject()'s Core::DescriptorSetLayout with no
+    * refcounting, leaving dangling raw pointers in live DescriptorSets and
+    * DescriptorUpdateTemplates (SIGSEGV in DescriptorSetLayoutBinding::GetBindingCount). */
+   simple_mtx_lock(&dev->state_mutex);
+   bool dup = false;
+   for (uint32_t i = 0; i < dev->n_deferred_dsls; i++) {
+      if (dev->deferred_dsls[i] == descriptorSetLayout) {
+         dup = true;
+         break;
+      }
+   }
+   if (!dup) {
+      if (dev->n_deferred_dsls == dev->cap_deferred_dsls) {
+         uint32_t nc = dev->cap_deferred_dsls ? dev->cap_deferred_dsls * 2 : 64;
+         VkDescriptorSetLayout *na = realloc(dev->deferred_dsls, nc * sizeof(*na));
+         if (na) {
+            dev->deferred_dsls = na;
+            dev->cap_deferred_dsls = nc;
+         }
+      }
+      if (dev->n_deferred_dsls < dev->cap_deferred_dsls)
+         dev->deferred_dsls[dev->n_deferred_dsls++] = descriptorSetLayout;
+   }
+   simple_mtx_unlock(&dev->state_mutex);
 }
 
 VKAPI_ATTR void VKAPI_CALL
