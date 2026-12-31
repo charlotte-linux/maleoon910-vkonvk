@@ -441,6 +441,7 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->cma_mem_map = _mesa_hash_table_u64_create(NULL);
    dev->img_map = _mesa_hash_table_u64_create(NULL);
    dev->view_map = _mesa_hash_table_u64_create(NULL);
+   dev->tmpl_map = _mesa_hash_table_u64_create(NULL);
 
    maleoon_init_dummy_resources(dev);
 
@@ -531,10 +532,6 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       if (dev->rps[i].rp) dev->dispatch_table.DestroyRenderPass(vdev, dev->rps[i].rp, NULL);
    free(dev->rps);
    dev->rps = NULL;
-   for (int i = 0; i < MALEOON_MAX_TMPLS; i++) {
-      free(dev->tmpls[i].entries);
-      dev->tmpls[i].entries = NULL;
-   }
 
    if (dev->tbdr_pool) dev->dispatch_table.DestroyDescriptorPool(vdev, dev->tbdr_pool, NULL);
    if (dev->tbdr_dsl) dev->dispatch_table.DestroyDescriptorSetLayout(vdev, dev->tbdr_dsl, NULL);
@@ -607,6 +604,14 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       hash_table_u64_foreach(dev->view_map, e)
          free(e.data);
       _mesa_hash_table_u64_destroy(dev->view_map);
+   }
+   if (dev->tmpl_map) {
+      hash_table_u64_foreach(dev->tmpl_map, e) {
+         struct maleoon_tmpl_meta *tm = e.data;
+         free(tm->entries);
+         free(tm);
+      }
+      _mesa_hash_table_u64_destroy(dev->tmpl_map);
    }
 
    if (dev->dummy_dmabuf_fd >= 0) {
@@ -2333,6 +2338,25 @@ maleoon_UpdateDescriptorSets(VkDevice _device,
    free(nw);
 }
 
+static size_t
+maleoon_tmpl_entry_elem_size(VkDescriptorType dt)
+{
+   switch (dt) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      return sizeof(VkBufferView);
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      return sizeof(VkDescriptorBufferInfo);
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+      return 1;
+   default:
+      return sizeof(VkDescriptorImageInfo);
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 maleoon_CreateDescriptorUpdateTemplate(
    VkDevice _device,
@@ -2348,29 +2372,41 @@ maleoon_CreateDescriptorUpdateTemplate(
       size_t max_b = 0;
       for (uint32_t i = 0; i < pCreateInfo->descriptorUpdateEntryCount; i++) {
          const VkDescriptorUpdateTemplateEntry *e = &pCreateInfo->pDescriptorUpdateEntries[i];
-         size_t elem = (e->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-                        e->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
-                          ? sizeof(VkBufferView)
-                          : sizeof(VkDescriptorImageInfo);
-         size_t stride = e->stride ? e->stride : elem;
-         size_t end = e->offset + (size_t)(e->descriptorCount > 0 ? e->descriptorCount - 1 : 0) * stride + elem;
+         if (e->descriptorCount == 0)
+            continue;
+         size_t end;
+         if (e->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            end = e->offset + (size_t)e->descriptorCount;
+         } else {
+            size_t elem = maleoon_tmpl_entry_elem_size(e->descriptorType);
+            size_t stride = e->stride ? e->stride : elem;
+            end = e->offset + (size_t)(e->descriptorCount - 1) * stride + elem;
+         }
          if (end > max_b)
             max_b = end;
       }
-      simple_mtx_lock(&dev->state_mutex);
-      for (int i = 0; i < MALEOON_MAX_TMPLS; i++) {
-         if (!dev->tmpls[i].tmpl) {
-            dev->tmpls[i].tmpl = *pDescriptorUpdateTemplate;
-            dev->tmpls[i].count = pCreateInfo->descriptorUpdateEntryCount;
-            dev->tmpls[i].entries = calloc(pCreateInfo->descriptorUpdateEntryCount,
-                                           sizeof(VkDescriptorUpdateTemplateEntry));
-            memcpy(dev->tmpls[i].entries, pCreateInfo->pDescriptorUpdateEntries,
-                   pCreateInfo->descriptorUpdateEntryCount * sizeof(VkDescriptorUpdateTemplateEntry));
-            dev->tmpls[i].max_bytes = max_b;
-            break;
+      struct maleoon_tmpl_meta *tm = calloc(1, sizeof(*tm));
+      if (tm) {
+         tm->tmpl = *pDescriptorUpdateTemplate;
+         tm->count = pCreateInfo->descriptorUpdateEntryCount;
+         tm->entries = calloc(tm->count, sizeof(VkDescriptorUpdateTemplateEntry));
+         if (tm->entries) {
+            memcpy(tm->entries, pCreateInfo->pDescriptorUpdateEntries,
+                   tm->count * sizeof(VkDescriptorUpdateTemplateEntry));
+            tm->max_bytes = max_b;
+            simple_mtx_lock(&dev->state_mutex);
+            struct maleoon_tmpl_meta *old =
+               _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)tm->tmpl);
+            if (old) {
+               free(old->entries);
+               free(old);
+            }
+            _mesa_hash_table_u64_insert(dev->tmpl_map, (uint64_t)(uintptr_t)tm->tmpl, tm);
+            simple_mtx_unlock(&dev->state_mutex);
+         } else {
+            free(tm);
          }
       }
-      simple_mtx_unlock(&dev->state_mutex);
    }
    return r;
 }
@@ -2383,13 +2419,12 @@ maleoon_DestroyDescriptorUpdateTemplate(VkDevice _device,
    VK_FROM_HANDLE(maleoon_device, dev, _device);
    if (descriptorUpdateTemplate) {
       simple_mtx_lock(&dev->state_mutex);
-      for (int i = 0; i < MALEOON_MAX_TMPLS; i++) {
-         if (dev->tmpls[i].tmpl == descriptorUpdateTemplate) {
-            dev->tmpls[i].tmpl = VK_NULL_HANDLE;
-            free(dev->tmpls[i].entries);
-            dev->tmpls[i].entries = NULL;
-            break;
-         }
+      struct maleoon_tmpl_meta *tm =
+         _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)descriptorUpdateTemplate);
+      if (tm) {
+         _mesa_hash_table_u64_remove(dev->tmpl_map, (uint64_t)(uintptr_t)descriptorUpdateTemplate);
+         free(tm->entries);
+         free(tm);
       }
       simple_mtx_unlock(&dev->state_mutex);
    }
@@ -2411,13 +2446,8 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
    }
 
    simple_mtx_lock(&dev->state_mutex);
-   struct maleoon_tmpl_meta *m = NULL;
-   for (int i = 0; i < MALEOON_MAX_TMPLS; i++) {
-      if (dev->tmpls[i].tmpl == descriptorUpdateTemplate) {
-         m = &dev->tmpls[i];
-         break;
-      }
-   }
+   struct maleoon_tmpl_meta *m =
+      _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)descriptorUpdateTemplate);
    if (!m || !m->max_bytes) {
       simple_mtx_unlock(&dev->state_mutex);
       dev->dispatch_table.UpdateDescriptorSetWithTemplate(
@@ -2425,16 +2455,78 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
       return;
    }
 
+   /* Fast read-only scan: avoid copying pData unless nullDescriptor or
+    * feedback-loop layout patching is actually required. */
+   bool need_patch = false;
+   const uint8_t *src = (const uint8_t *)pData;
+   for (uint32_t i = 0; i < m->count && !need_patch; i++) {
+      const VkDescriptorUpdateTemplateEntry *e = &m->entries[i];
+      VkDescriptorType dt = e->descriptorType;
+      if (e->descriptorCount == 0 || dt == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+         continue;
+      size_t elem = maleoon_tmpl_entry_elem_size(dt);
+      size_t stride = e->stride ? e->stride : elem;
+      for (uint32_t j = 0; j < e->descriptorCount; j++) {
+         const uint8_t *p = src + e->offset + (size_t)j * stride;
+         if (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+             dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+             dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+             dt == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+            const VkDescriptorBufferInfo *bi = (const VkDescriptorBufferInfo *)p;
+            if (bi->buffer == VK_NULL_HANDLE) {
+               need_patch = true;
+               break;
+            }
+         } else if (dt == VK_DESCRIPTOR_TYPE_SAMPLER) {
+            const VkDescriptorImageInfo *ii = (const VkDescriptorImageInfo *)p;
+            if (ii->sampler == VK_NULL_HANDLE) {
+               need_patch = true;
+               break;
+            }
+         } else if (dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                    dt == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                    dt == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                    dt == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+            const VkDescriptorImageInfo *ii = (const VkDescriptorImageInfo *)p;
+            if (ii->imageLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+                ii->imageView == VK_NULL_HANDLE ||
+                (dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && ii->sampler == VK_NULL_HANDLE)) {
+               need_patch = true;
+               break;
+            }
+         } else if (dt == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                    dt == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            const VkBufferView *bv = (const VkBufferView *)p;
+            if (*bv == VK_NULL_HANDLE) {
+               need_patch = true;
+               break;
+            }
+         }
+      }
+   }
+
+   if (!need_patch) {
+      simple_mtx_unlock(&dev->state_mutex);
+      dev->dispatch_table.UpdateDescriptorSetWithTemplate(
+         dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
+      return;
+   }
+
    uint8_t *copy = malloc(m->max_bytes);
+   if (!copy) {
+      simple_mtx_unlock(&dev->state_mutex);
+      dev->dispatch_table.UpdateDescriptorSetWithTemplate(
+         dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
+      return;
+   }
    memcpy(copy, pData, m->max_bytes);
    for (uint32_t i = 0; i < m->count; i++) {
       const VkDescriptorUpdateTemplateEntry *e = &m->entries[i];
       VkDescriptorType dt = e->descriptorType;
-      size_t stride = e->stride ? e->stride :
-         ((dt == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-           dt == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
-             ? sizeof(VkBufferView)
-             : sizeof(VkDescriptorImageInfo));
+      if (e->descriptorCount == 0 || dt == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+         continue;
+      size_t elem = maleoon_tmpl_entry_elem_size(dt);
+      size_t stride = e->stride ? e->stride : elem;
       for (uint32_t j = 0; j < e->descriptorCount; j++) {
          uint8_t *p = copy + e->offset + (size_t)j * stride;
          if (dt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
@@ -2445,6 +2537,10 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
             if (bi->buffer == VK_NULL_HANDLE) {
                bi->buffer = dev->dummy_buf; bi->offset = 0; bi->range = 64;
             }
+         } else if (dt == VK_DESCRIPTOR_TYPE_SAMPLER) {
+            VkDescriptorImageInfo *ii = (VkDescriptorImageInfo *)p;
+            if (ii->sampler == VK_NULL_HANDLE)
+               ii->sampler = dev->dummy_sampler;
          } else if (dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                     dt == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                     dt == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||

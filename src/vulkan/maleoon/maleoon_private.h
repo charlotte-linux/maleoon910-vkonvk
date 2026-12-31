@@ -37,7 +37,6 @@
 extern "C" {
 #endif
 
-#define MALEOON_MAX_TMPLS  512
 #define MALEOON_AUX_RING_SIZE  (1u * 1024u * 1024u)
 #define MALEOON_AUX_SLOT_ALIGN 512u
 #define MALEOON_FAKE_QPOOL_TAG 0x4d414c5100000000ULL
@@ -311,19 +310,19 @@ struct maleoon_device {
    struct hash_table_u64 *cma_mem_map;
    struct hash_table_u64 *img_map;
    struct hash_table_u64 *view_map;
+   struct hash_table_u64 *tmpl_map;
    uint64_t fake_qpool_seq;
 
    /* GPU Compute BC1–BC7 decoding state */
    struct maleoon_bc_state bc;
 
-   /* Dynamic rendering / render pass / framebuffer / template side tables */
+   /* Dynamic rendering / render pass / framebuffer side tables */
    struct maleoon_rp_entry *rps;
    uint32_t n_rps;
    uint32_t cap_rps;
    struct maleoon_fb_entry *fbs;
    uint32_t n_fbs;
    uint32_t cap_fbs;
-   struct maleoon_tmpl_meta tmpls[MALEOON_MAX_TMPLS];
 };
 
 VK_DEFINE_HANDLE_CASTS(maleoon_device, vk.base, VkDevice,

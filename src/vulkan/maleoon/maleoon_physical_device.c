@@ -183,6 +183,18 @@ maleoon_enumerate_physical_devices(struct vk_instance *_instance)
       pdev->wsi_device.supports_modifiers = true;
       pdev->wsi_device.wants_linear = true;
       pdev->wsi_device.supports_scanout = true;
+      /* Default WSI presentation to FIFO (VSync + wp_fifo_v1 on Wayland) unless
+       * the caller explicitly sets MESA_VK_WSI_PRESENT_MODE.
+       *
+       * The proprietary hvgr kernel driver does not automatically attach
+       * dma_resv read fences onto imported DMA-BUFs during vkQueueSubmit. Under
+       * MAILBOX (which Zink Kopper selects for eglSwapInterval(0), e.g. Firefox
+       * on Wayland), superseding frames trigger early wl_buffer.release before
+       * the compositor's GPU batch reads the buffer, causing block/frame
+       * flicker. FIFO activates wp_fifo_v1 barriers so buffers are latched in
+       * strict VSync order without hiding MAILBOX from present mode queries. */
+      if (pdev->wsi_device.override_present_mode == VK_PRESENT_MODE_MAX_ENUM_KHR)
+         pdev->wsi_device.override_present_mode = VK_PRESENT_MODE_FIFO_KHR;
       pdev->vk.wsi_device = &pdev->wsi_device;
 
       list_addtail(&pdev->vk.link, &_instance->physical_devices.list);
