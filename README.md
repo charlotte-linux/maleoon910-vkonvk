@@ -71,6 +71,39 @@ maleoon-zink eglinfo -p wayland -B
 
 ---
 
+## 致谢与借鉴项目
+
+本项目在架构选型、基础设施复用与关键特性实现上直接复用或借鉴了以下开源项目与规范（特此区分**直接复用**、**架构借鉴**与**本项目独立实现**）：
+
+### 1. 直接复用组件与代码模板
+- **[Mesa 3D](https://gitlab.freedesktop.org/mesa/mesa)（26.3.2，MIT）**：
+  - 直接作为构建宿主与公共运行时，复用 `src/vulkan/runtime/`（`vk_runtime`、分发调度、通用 Vulkan 1.3/1.4 入口、`vk_sync`）、`src/vulkan/wsi/`（原生 Wayland/X11 Swapchain 与 Kopper 支持，彻底绕过原厂损坏的 WSI）以及 `src/gallium/drivers/zink/`（发行版原版 Mesa Zink）。
+  - [maleoon_trampolines_gen.py](src/vulkan/maleoon/maleoon_trampolines_gen.py) 基于 Mesa 上游 Intel 编写的 `vk_dispatch_trampolines_gen.py`（`Copyright © 2020 Intel Corporation`, MIT）改制，用于根据 `vk.xml` 自动生成 `physical_device` 与 `device` 的透传跳板表。
+- **`charlotte-linux` 组织内配套项目**：
+  - `kirin9000c-hvgr-dkms`：提供 Linux 6.18 主线内核态 `/dev/hvgr0` 驱动、DMA-BUF / `sync_file` 基础设施及本轮联动修复的 `sameva` AB-BA 死锁补丁。
+  - `maleoon910-wayland-compat` / `hisi-dpu` 主线移植经验：沿用了早期对 `libhvgr.so` `OPAQUE_FD == dma-buf`、`DRM_FORMAT_MOD_LINEAR` 约束及 `charlotte-dpu` 无 SMMU CMA scanout 需求的实测结论。
+
+### 2. 架构与算法思路借鉴
+- **[leegao/bionic-vulkan-wrapper](https://github.com/leegao/bionic-vulkan-wrapper) 与 [xMeM/mesa](https://github.com/xMeM/mesa)（`src/vulkan/wrapper`，MIT）**：
+  - 借鉴了「单文件 Mesa Vulkan-on-Vulkan 包装 ICD + `vk.xml` 自动跳板 + 底层 `dlopen` 隔离闭源驱动 + GPU Compute 实时解压 BC 纹理」的整体架构范式（未直接复制其源码或着色器，所有 `maleoon_*.c` 与 BC 着色器均按 Maleoon 910 硬件边界独立重写）。
+- **[Google ANGLE](https://chromium.googlesource.com/angle/angle)（`spv_utils`）**：
+  - 借鉴了在 SPIR-V 字节码层直接做定点重写（而不引入完整 NIR 往返与 LLVM 依赖）来模拟 `VK_EXT_transform_feedback` 与 `VK_EXT_vertex_attribute_divisor` 的工程思路。
+- **[Blender](https://projects.blender.org/blender/blender)（`VKRenderPassFallback`）**：
+  - 参考了 `VK_KHR_dynamic_rendering` 到传统 `VkRenderPass` / `VkFramebuffer` 的键值哈希缓存映射与 Depth/Stencil/Resolve 附件处理设计。
+- **Mesa [KosmicKrisp](https://gitlab.freedesktop.org/mesa/mesa) / [Honeykrisp](https://gitlab.freedesktop.org/mesa/mesa) / [PanVK](https://gitlab.freedesktop.org/mesa/mesa)**：
+  - 在路线调研阶段借鉴了现代 Mesa Vulkan 驱动如何利用 `vk_runtime`、`vk_meta` 与 TBDR `subpassInput` 补齐缺失扩展的经验；并基于实机压测主动舍弃了重型的 `libpoly` + `mesa_clc` + LLVM 路径，换取 8 GiB RAM 本机可秒级迭代的零 LLVM 轻量化方案。
+
+### 3. 规范与数据表参考
+- **Khronos Vulkan 1.4.304 规范、SPIR-V 1.6 规范与 Data Format Specification 1.3**（以及 **Mesa BPTC** 参考表）：用于实现 [maleoon_spirv.c](src/vulkan/maleoon/maleoon_spirv.c) 中的指令编解码/降级逻辑，以及 [shaders/bc6h.comp](src/vulkan/maleoon/shaders/bc6h.comp)、[shaders/bc7.comp](src/vulkan/maleoon/shaders/bc7.comp) 中的 BC6H/BC7 分区、锚点与权重查表。
+
+### 4. 本项目独立自研部分
+- 零外部依赖的纯 C SPIR-V 二进制变换器 [maleoon_spirv.c](src/vulkan/maleoon/maleoon_spirv.c)（含 BiSheng `OPT=2` 解锁、单通道纹理 DCE 锚定、`OpImageSampleProj*` 投影除法降级、VS-BDA `divisor`/XFB、TBDR `subpassInput` `dualSrcBlend`/`logicOp`、Vulkan 1.4 `OpGroupNonUniformRotateKHR` 降级等全部 10+ 段 Pass）。
+- 适配 Maleoon 910（无 `shaderInt64`、使用 `GL_EXT_buffer_reference_uvec2`）的全 16 格式 GPU Compute BC1–BC7 解码管线 [maleoon_bc.c](src/vulkan/maleoon/maleoon_bc.c) 与 `shaders/bc*.comp`。
+- `libbishenggpucompiler_v200.so.15` 编译选项探针与 `RTLD_LOCAL | RTLD_DEEPBIND` 隔离加载机制。
+- 面向无 `DRM_CAP_SYNCOBJ` 平台的双向硬件 `hvgr_timeline` `sync_file` DMA-BUF 隐式同步桥接、持久化 per-DSL `push_descriptor` 缓存池与零拷贝 CMA scanout 适配。
+
+---
+
 ## 声明
 
 - 本仓库**不包含任何华为/海思专有闭源库二进制或固件**；所有实验与构建均在本地 git 忽略目录 `work/` 中对原厂库的只读副本操作，**绝不修改系统 `/usr/lib64/maleoon910/`**。
