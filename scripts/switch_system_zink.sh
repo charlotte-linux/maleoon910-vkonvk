@@ -100,15 +100,19 @@ do_enable() {
 # Managed by maleoon910-vkonvk/scripts/switch_system_zink.sh (restore via: sudo switch_system_zink.sh restore).
 # - KWIN_DRM_USE_MODIFIERS=0: use linear scanout BOs on charlotte-dpu
 # - KWIN_DISABLE_VULKAN=1: use KWin's mature OpenGL/Zink compositor backend
-# - MESA_LOADER_DRIVER_OVERRIDE=zink: lets unprivileged Xwayland/X11 DRI3 GLX and
-#   renderD128 GBM clients bypass kmsro's CREATE_DUMB Permission denied while
-#   kwin_wayland (cap_sys_nice=ep) ignores it via secure_getenv() and stays on kmsro.
+# - MESA_LOADER_DRIVER_OVERRIDE=zink: bypasses Mesa kmsro/renderonly on BOTH
+#   renderD128 clients (avoiding CREATE_DUMB EACCES and renderonly_scanout_destroy
+#   DESTROY_DUMB EACCES GEM handle leak) and kwin_wayland (CMA scanout backed by
+#   maleoon910-vkonvk's maleoon_try_alloc_cma_scanout).
 # - XWAYLAND_NO_GLAMOR intentionally omitted: hardware Xwayland Glamor + DRI3 + GLX 4.0 enabled!
 KWIN_DRM_USE_MODIFIERS=0
 KWIN_DISABLE_VULKAN=1
 MESA_LOADER_DRIVER_OVERRIDE=zink
 EOF
     chmod 644 "$F_ENV"
+    if [[ -x /usr/bin/kwin_wayland ]] && command -v setcap >/dev/null 2>&1; then
+        setcap -r /usr/bin/kwin_wayland 2>/dev/null || true
+    fi
     ldconfig
     command -v restorecon >/dev/null 2>&1 && restorecon /etc/ld.so.cache "$F_ENV" 2>/dev/null || true
 }
@@ -150,6 +154,7 @@ cp -a "${BACKUP_DIR}/maleoon_vulkan.json" "${F_VK}" 2>/dev/null || true
 cp -a "${BACKUP_DIR}/10_maleoon910.json" "${F_EGL}" 2>/dev/null || true
 cp -a "${BACKUP_DIR}/hisi-dpu_gbm.so" "${F_GBM}" 2>/dev/null || true
 cp -a "${BACKUP_DIR}/90-kwin-hisi-drm.conf" "${F_ENV}" 2>/dev/null || true
+setcap cap_sys_nice=ep /usr/bin/kwin_wayland 2>/dev/null || true
 rm -f "${F_DEFAULT_ZINK}" "${WD_TMR}" /etc/systemd/system/timers.target.wants/maleoon-zink-watchdog.timer
 /usr/sbin/ldconfig
 command -v restorecon >/dev/null 2>&1 && restorecon /etc/ld.so.cache "${F_ENV}" 2>/dev/null || true
@@ -216,6 +221,9 @@ restore)
             echo "[zink-switch] Restored: $f"
         fi
     done
+    if [[ -x /usr/bin/kwin_wayland ]] && command -v setcap >/dev/null 2>&1; then
+        setcap cap_sys_nice=ep /usr/bin/kwin_wayland 2>/dev/null || true
+    fi
     ldconfig
     command -v restorecon >/dev/null 2>&1 && restorecon /etc/ld.so.cache "$F_ENV" 2>/dev/null || true
     echo ""
