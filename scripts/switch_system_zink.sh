@@ -9,11 +9,12 @@
 # NEVER deletes or modifies /usr/lib64/maleoon910/ or GPU firmware.
 #
 # Usage:
-#   sudo ./scripts/switch_system_zink.sh enable        # make pure Mesa Zink the permanent daily default
-#   sudo ./scripts/switch_system_zink.sh test [sec]    # switch + arm auto-rollback watchdog (default 300s)
-#   sudo ./scripts/switch_system_zink.sh confirm       # disarm watchdog (works for GRUB test boot too!)
-#   sudo ./scripts/switch_system_zink.sh restore       # rollback to maleoon910-wayland-compat
-#   ./scripts/switch_system_zink.sh status             # show current active mode & watchdog state
+#   sudo maleoon-zink-switch enable        # enable system-wide pure Mesa Zink (default after install)
+#   sudo maleoon-zink-switch disable       # disable system-wide Zink (restores compat layer if installed)
+#   sudo maleoon-zink-switch restore       # alias for 'disable'
+#   sudo maleoon-zink-switch test [sec]    # enable + arm auto-rollback watchdog (default 300s)
+#   sudo maleoon-zink-switch confirm       # disarm watchdog (works for GRUB test boot too!)
+#   maleoon-zink-switch status             # show current active mode & watchdog state
 
 set -euo pipefail
 
@@ -33,6 +34,7 @@ F_ENV="/etc/environment.d/90-kwin-hisi-drm.conf"
 F_DRIRC="/usr/share/drirc.d/90-maleoon910-zink.conf"
 F_OUR_ICD="/usr/share/vulkan/icd.d/maleoon910_vkonvk_icd.json"
 F_DEFAULT_ZINK="/etc/maleoon910-zink-default"
+F_DISABLED="/etc/maleoon910-vkonvk-disabled"
 RUN_WD_FILE="/run/maleoon-zink-watchdog-sec"
 RUN_CONFIRM_FILE="/run/maleoon-zink-confirmed"
 WD_TMR="/etc/systemd/system/maleoon-zink-watchdog.timer"
@@ -62,10 +64,13 @@ show_status() {
     printf "  Compat EGL vendor    : %s\n" "$([ -f "$F_EGL" ] && echo ACTIVE || echo masked)"
     printf "  Compat GBM backend   : %s\n" "$([ -f "$F_GBM" ] && echo ACTIVE || echo masked)"
     printf "  Auto-rollback armed  : %s\n" "$wd_armed"
-    if [ ! -f "$F_VK" ] && [ ! -f "$F_EGL" ] && [ ! -f "$F_GBM" ] && [ -f "$F_OUR_ICD" ]; then
-        echo "  Active Mode          : PURE MESA ZINK (maleoon910-vkonvk, Vulkan 1.4)"
+    printf "  Active Mode          : "
+    if [ -f "$F_DRIRC" ] && [ ! -f "$F_VK" ] && [ ! -f "$F_EGL" ] && [ ! -f "$F_GBM" ] && [ -f "$F_OUR_ICD" ]; then
+        echo "PURE MESA ZINK (maleoon910-vkonvk, Vulkan 1.4)"
+    elif [ -f "$F_EGL" ] || [ -f "$F_GBM" ] || [ -f "$F_VK" ]; then
+        echo "LEGACY COMPAT LAYER (maleoon910-wayland-compat)"
     else
-        echo "  Active Mode          : LEGACY COMPAT LAYER (maleoon910-wayland-compat)"
+        echo "DISABLED / STOCK MESA (use 'maleoon-zink <cmd>' per-app or 'sudo maleoon-zink-switch enable')"
     fi
 }
 
@@ -149,14 +154,28 @@ enable)
         echo "ERROR: Run with sudo: sudo $0 enable" >&2
         exit 1
     fi
+    rm -f "$F_DISABLED"
     do_enable
     touch "$F_DEFAULT_ZINK"
     echo ""
     show_status
     echo ""
-    echo "[zink-switch] Done! Pure Mesa Zink is now the permanent daily default."
-    echo "[zink-switch] Instant rollback (even from Ctrl+Alt+F3 TTY):"
-    echo "    sudo $REPO_DIR/scripts/switch_system_zink.sh restore"
+    echo "[zink-switch] Pure Mesa Zink + Vulkan 1.4 is now enabled system-wide (reboot or re-login to take effect)."
+    echo "[zink-switch] To disable anytime: sudo maleoon-zink-switch disable"
+    ;;
+enable-if-not-disabled)
+    if [[ $EUID -ne 0 ]]; then
+        echo "ERROR: Run with sudo: sudo $0 enable-if-not-disabled" >&2
+        exit 1
+    fi
+    if [[ -f "$F_DISABLED" ]]; then
+        echo "[zink-switch] System-wide pure Mesa Zink is currently disabled ($F_DISABLED exists)."
+        echo "[zink-switch] Respecting user setting (run 'sudo maleoon-zink-switch enable' to re-enable)."
+        exit 0
+    fi
+    do_enable
+    touch "$F_DEFAULT_ZINK"
+    echo "[zink-switch] Enabled system-wide pure Mesa Zink + Vulkan 1.4 by default (disable anytime: sudo maleoon-zink-switch disable)."
     ;;
 test)
     if [[ $EUID -ne 0 ]]; then
@@ -228,30 +247,53 @@ confirm)
     echo "[zink-switch] Auto-rollback watchdog disarmed (userspace + kernel soft_reboot = 0)."
     show_status
     ;;
-restore)
+disable|restore)
     if [[ $EUID -ne 0 ]]; then
-        echo "ERROR: Run with sudo: sudo $0 restore" >&2
+        echo "ERROR: Run with sudo: sudo $0 $cmd" >&2
         exit 1
     fi
+    is_uninstall=0
+    [[ "${2:-}" == "--uninstall" ]] && is_uninstall=1
     disarm_watchdog
     rm -f "$F_DEFAULT_ZINK" /etc/systemd/system/maleoon-zink-watchdog-oneshot.service
     systemctl daemon-reload 2>/dev/null || true
     rm -f "$F_DRIRC"
-    for f in "$F_VK" "$F_EGL" "$F_GBM" "$F_ENV"; do
+    restored_compat=0
+    for f in "$F_VK" "$F_EGL" "$F_GBM"; do
         base="$(basename "$f")"
         if [[ -f "$BACKUP_DIR/$base" ]]; then
+            mkdir -p "$(dirname "$f")"
             cp -a "$BACKUP_DIR/$base" "$f"
             echo "[zink-switch] Restored: $f"
+            restored_compat=1
         fi
     done
+    if [[ -f "$BACKUP_DIR/$(basename "$F_ENV")" ]]; then
+        mkdir -p "$(dirname "$F_ENV")"
+        cp -a "$BACKUP_DIR/$(basename "$F_ENV")" "$F_ENV"
+        echo "[zink-switch] Restored: $F_ENV"
+    elif [[ -f "$F_ENV" ]] && grep -q "pure upstream Mesa Zink" "$F_ENV" 2>/dev/null; then
+        rm -f "$F_ENV"
+    fi
+    if [[ "$is_uninstall" -eq 1 ]]; then
+        rm -f "$F_DISABLED"
+    else
+        touch "$F_DISABLED"
+    fi
     ldconfig
     command -v restorecon >/dev/null 2>&1 && restorecon /etc/ld.so.cache "$F_ENV" 2>/dev/null || true
-    echo ""
-    show_status
-    echo "[zink-switch] Restored maleoon910-wayland-compat cleanly. Reboot or re-login to take effect."
+    if [[ "$is_uninstall" -eq 0 ]]; then
+        echo ""
+        show_status
+        if [[ "$restored_compat" -eq 1 ]]; then
+            echo "[zink-switch] Disabled system-wide Zink and restored maleoon910-wayland-compat. Reboot or re-login to take effect."
+        else
+            echo "[zink-switch] Disabled system-wide Zink (per-app 'maleoon-zink <cmd>' still works). Reboot or re-login to take effect."
+        fi
+    fi
     ;;
 *)
-    echo "Usage: $0 {status|enable|test [seconds]|confirm|restore}" >&2
+    echo "Usage: $0 {status|enable|disable|restore|test [seconds]|confirm}" >&2
     exit 1
     ;;
 esac

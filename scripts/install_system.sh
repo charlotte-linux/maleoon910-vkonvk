@@ -20,6 +20,9 @@ LDCONF_FILE="${DESTDIR:-}/etc/ld.so.conf.d/98-maleoon910-vkonvk.conf"
 
 if [[ "${1:-}" == "--uninstall" ]]; then
     echo "[maleoon-vkonvk] Uninstalling from $LIB_DIR, $ICD_DIR, $BIN_DIR ..."
+    if [[ -z "${DESTDIR:-}" && -x "$BIN_DIR/maleoon-zink-switch" ]]; then
+        "$BIN_DIR/maleoon-zink-switch" disable --uninstall || true
+    fi
     rm -rf "$LIB_DIR"
     rm -f "$ICD_DIR/maleoon910_vkonvk_icd.json"
     rm -f "$BIN_DIR/maleoon-zink" "$BIN_DIR/maleoon-vkonvk-sync-vendor" "$BIN_DIR/maleoon-zink-switch"
@@ -84,8 +87,12 @@ exec "$@"
 EOF
 chmod 755 "$BIN_DIR/maleoon-zink"
 
-echo "[maleoon-vkonvk] Installed cleanly (zero ld.so.conf.d shadowing):"
+if [[ -z "${DESTDIR:-}" && "${1:-}" != "--no-enable" ]]; then
+    "$BIN_DIR/maleoon-zink-switch" enable-if-not-disabled || true
+fi
+
+echo "[maleoon-vkonvk] Installed cleanly (enabled by default; disable anytime: sudo maleoon-zink-switch disable):"
 echo "  ICD lib : $LIB_DIR/libvulkan_maleoon910_vkonvk.so"
 echo "  ICD JSON: $ICD_DIR/maleoon910_vkonvk_icd.json"
 echo "  Launcher: $BIN_DIR/maleoon-zink"
-echo "  Try: maleoon-zink eglinfo -p gbm -B"
+echo "  Switcher: $BIN_DIR/maleoon-zink-switch"

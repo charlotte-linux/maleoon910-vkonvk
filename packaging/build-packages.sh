@@ -143,6 +143,7 @@ EOF
 set -e
 rm -f /etc/ld.so.conf.d/98-maleoon910-vkonvk.conf "${libdir}/maleoon910-vkonvk/libvulkan_maleoon910.so"
 /usr/bin/maleoon-vkonvk-sync-vendor "${libdir}/maleoon910-vkonvk" || true
+/usr/bin/maleoon-zink-switch enable-if-not-disabled || true
 ldconfig
 EOF
 
@@ -150,6 +151,7 @@ EOF
 #!/bin/sh
 set -e
 if [ "\$1" = "remove" ] || [ "\$1" = "purge" ]; then
+    /usr/bin/maleoon-zink-switch disable --uninstall || true
     rm -f "${libdir}/maleoon910-vkonvk/libhvgr.so"
 fi
 EOF
@@ -216,6 +218,7 @@ EOF
 post_install() {
     rm -f /etc/ld.so.conf.d/98-maleoon910-vkonvk.conf /usr/lib/maleoon910-vkonvk/libvulkan_maleoon910.so
     /usr/bin/maleoon-vkonvk-sync-vendor /usr/lib/maleoon910-vkonvk || true
+    /usr/bin/maleoon-zink-switch enable-if-not-disabled || true
     ldconfig
 }
 
@@ -224,6 +227,7 @@ post_upgrade() {
 }
 
 pre_remove() {
+    /usr/bin/maleoon-zink-switch disable --uninstall || true
     rm -f /usr/lib/maleoon910-vkonvk/libhvgr.so
 }
 

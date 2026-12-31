@@ -71,69 +71,56 @@ sudo ./scripts/install_system.sh
 
 ---
 
-### 第 3 步：选择使用方式（两种模式二选一）
+### 第 3 步：重启 / 重新登录并验证（安装后默认已启用）
 
-安装完本包后，**默认不会改动现有桌面配置**（如果装了兼容层，桌面仍默认走兼容层）。你可以先用模式 A 验证，确认满意后再用模式 B 切全系统。
+安装完成后，本包会**自动启用全系统纯 Mesa Zink + Vulkan 1.4**（如果系统此前装过 `maleoon910-wayland-compat`，会自动将其入口文件备份到 `/var/lib/maleoon910-vkonvk-backup/` 并无损屏蔽，绝不删除原厂库）。
 
-#### 模式 A：单应用按需启动（零改动系统默认桌面）
-
-任意需要走纯 Mesa Zink + Vulkan 1.4 的程序，直接在命令前加 `maleoon-zink`：
+重启或重新登录 Wayland 会话后，无需加任何环境变量前缀，直接验证即可：
 
 ```bash
-# 1. 验证 Vulkan 1.4.304 与 OpenGL 4.0 / GLES 3.2 正常点亮
-maleoon-zink vulkaninfo --summary
-maleoon-zink eglinfo -p wayland -B
-
-# 2. 运行任意 Wayland / OpenGL / Vulkan 应用或跑分
-maleoon-zink glmark2-wayland
-maleoon-zink vkmark --winsys wayland
-maleoon-zink firefox
-maleoon-zink obs
+vulkaninfo --summary
+eglinfo -p wayland -B
 ```
 
 预期输出中应能看到：
 - `vulkaninfo`：`deviceName = Maleoon 910 (vkonvk)`，`apiVersion = 1.4.304`
 - `eglinfo`：`OpenGL core profile version: 4.0 (Core Profile) Mesa ...`、`OpenGL ES profile version: OpenGL ES 3.2 Mesa ...`，渲染器为 `zink Vulkan 1.4(Maleoon 910 (vkonvk) ...)`
 
-#### 模式 B：全系统桌面切换为纯 Mesa Zink（推荐日常使用）
+---
 
-如果你希望 **KDE Plasma 6 / GNOME / KWin / Firefox / Chromium / Qt6 / GTK4 / Xwayland Glamor / Flatpak** 整个桌面原生跑在纯上游 Mesa Zink + Vulkan 1.4 下（彻底告别兼容层，无需每次加 `maleoon-zink` 前缀）：
+### 可选开关与按需启动
 
-```bash
-# 1. 切换全系统默认为纯 Mesa Zink（会自动备份兼容层入口文件，绝不删除原厂库）
-sudo maleoon-zink-switch enable
-
-# 2. 重启或重新登录 Wayland 会话后验证（无需再加 maleoon-zink 前缀）
-vulkaninfo --summary
-eglinfo -p wayland -B
-```
-
-查看状态或随时一键回滚回兼容层：
+你可以随时关闭全系统默认（回退到 `maleoon910-wayland-compat` 或原生 Mesa），也可以随时重新开启：
 
 ```bash
 # 查看当前生效的图形模式
 maleoon-zink-switch status
 
-# 一键还原回 maleoon910-wayland-compat（即使桌面黑屏也可切 Ctrl+Alt+F3 TTY 执行）
-sudo maleoon-zink-switch restore
+# 关闭全系统纯 Mesa Zink（若曾装过兼容层会自动还原；即使桌面异常也可切 Ctrl+Alt+F3 TTY 执行）
+sudo maleoon-zink-switch disable
+
+# 重新启用全系统纯 Mesa Zink
+sudo maleoon-zink-switch enable
+
+# 安全试用（带 300 秒自动回滚看门狗，重启进桌面确认正常后运行 sudo maleoon-zink-switch confirm）
+sudo maleoon-zink-switch test 300
 ```
 
-> **安全试用模式**：第一次切换如果担心黑屏，可用 `sudo maleoon-zink-switch test 300`（开启 300 秒自动回滚看门狗），重启进桌面确认正常后运行 `sudo maleoon-zink-switch confirm` 关闭自动回滚。
+> 关闭全系统默认后，仍可使用 `maleoon-zink <程序>` 对单个应用按需启用纯 Mesa Zink + Vulkan 1.4（例如 `maleoon-zink obs`、`maleoon-zink glmark2-wayland`）；后续升级本包也会尊重你的关闭选择，不会擅自重新开启。
 
 ---
 
 ### 常见问题与提示
 
-1. **同时装着 `maleoon910-wayland-compat` 会冲突吗？**
-   - 仅安装本包、未执行 `maleoon-zink-switch enable` 时：**无文件冲突、无 `ldconfig` 遮蔽**，桌面保持兼容层不变；但未指定 `VK_DRIVER_FILES` 的原生 Vulkan 程序会枚举出两张卡（兼容层 1.2 排在前面），使用 `maleoon-zink <程序>` 或切换至模式 B 即可解决。
-   - 若未来执行 `dnf/apt upgrade maleoon910-wayland-compat`，兼容层包可能会把被屏蔽的入口文件恢复回来，重新跑一遍 `sudo maleoon-zink-switch enable` 即可。
+1. **与 `maleoon910-wayland-compat` 的共存与升级说明**
+   - 安装本包时会自动备份并屏蔽兼容层入口，卸载本包或执行 `sudo maleoon-zink-switch disable` 时会自动还原兼容层，**无文件冲突、无 `ldconfig` 遮蔽**。
+   - 若未来执行 `dnf/apt upgrade maleoon910-wayland-compat`，兼容层包可能会重新释放被屏蔽的入口文件，此时只需再跑一次 `sudo maleoon-zink-switch enable` 即可。
 2. **Chromium / Electron 在 Wayland 下无法启动或闪退？**
    - 部分发行版（如 Fedora 45）的 Chromium 默认用 GTK3 插件会触发 Wayland 崩溃，添加 `--gtk-version=4`（或在 `~/.config/chromium-flags.conf` 写入 `--gtk-version=4`）即可。
 3. **KWin 桌面手感优化（可选）**：
    - 在 `~/.config/kwinrc` 的 `[Compositing]` 下设置 `LatencyPolicy=Low` 可进一步降低桌面合成延迟。
 4. **卸载**：
-   - 若曾切到全系统 Zink 且系统还保留兼容层，建议先 `sudo maleoon-zink-switch restore`。
-   - 包管理器安装：`sudo dnf remove maleoon910-vkonvk` / `sudo apt remove maleoon910-vkonvk` / `sudo pacman -R maleoon910-vkonvk`。
+   - 包管理器安装：`sudo dnf remove maleoon910-vkonvk` / `sudo apt remove maleoon910-vkonvk` / `sudo pacman -R maleoon910-vkonvk`（卸载钩子会自动清理 `drirc.d` / 环境变量并还原兼容层备份）。
    - 源码脚本安装：`sudo ./scripts/install_system.sh --uninstall`。
 
 ---

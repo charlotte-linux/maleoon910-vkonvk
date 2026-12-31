@@ -74,10 +74,12 @@ chmod 755 %{buildroot}%{_bindir}/maleoon-zink
 %post
 rm -f /etc/ld.so.conf.d/98-maleoon910-vkonvk.conf %{_libdir}/maleoon910-vkonvk/libvulkan_maleoon910.so
 /usr/bin/maleoon-vkonvk-sync-vendor "%{_libdir}/maleoon910-vkonvk" || true
+/usr/bin/maleoon-zink-switch enable-if-not-disabled || true
 /sbin/ldconfig
 
 %preun
 if [ "$1" -eq 0 ]; then
+    /usr/bin/maleoon-zink-switch disable --uninstall || true
     rm -f %{_libdir}/maleoon910-vkonvk/libhvgr.so
 fi
 
