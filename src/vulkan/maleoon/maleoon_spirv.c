@@ -70,8 +70,12 @@ enum {
    SpvOpCopyObject             = 83,
    SpvOpImageSampleImplicitLod = 87,
    SpvOpImageSampleExplicitLod = 88,
+   SpvOpImageSampleDrefImplicitLod = 89,
+   SpvOpImageSampleDrefExplicitLod = 90,
    SpvOpImageSampleProjImplicitLod = 91,
    SpvOpImageSampleProjExplicitLod = 92,
+   SpvOpImageSampleProjDrefImplicitLod = 93,
+   SpvOpImageSampleProjDrefExplicitLod = 94,
    SpvOpImageFetch             = 95,
    SpvOpImageGather            = 96,
    SpvOpImageRead              = 98,
@@ -1629,6 +1633,146 @@ mod_lower_subgroup_rotate(struct spv_mod *m)
    return true;
 }
 
+static bool
+is_sample_proj_op(uint32_t op)
+{
+   return op == SpvOpImageSampleProjImplicitLod ||
+          op == SpvOpImageSampleProjExplicitLod ||
+          op == SpvOpImageSampleProjDrefImplicitLod ||
+          op == SpvOpImageSampleProjDrefExplicitLod;
+}
+
+/* Workaround for BiSheng OPT=2 codegen bug on OpImageSampleProj*:
+ * When multiple projective texture samples share packed vec4 varyings (such as
+ * Qt6's hiqsubpixeldistancefieldtext.frag), BiSheng OPT=2 miscompiles
+ * OpImageSampleProjImplicitLod and returns 0 for affected samples (turning
+ * white subpixel text purple (170,170,255)). Lower all OpImageSampleProj* to
+ * explicit division by q + standard OpImageSample* so full OPT=2 stays exact. */
+static uint32_t
+mod_sampled_image_dim_comps(const struct spv_mod *m, uint32_t sampled_img_id)
+{
+   uint32_t si_ty = mod_lookup_val_type(m, sampled_img_id);
+   if (!si_ty)
+      return 0;
+   uint32_t op = 0, img_ty = 0, unused = 0;
+   if (!lookup_type_info(m, si_ty, &op, &img_ty, &unused) || op != SpvOpTypeSampledImage)
+      return 0;
+   uint32_t iop = 0, st = 0, dim = 0;
+   if (!lookup_type_info(m, img_ty, &iop, &st, &dim) || iop != SpvOpTypeImage)
+      return 0;
+   switch (dim) {
+   case 0: /* 1D */   return 1;
+   case 1: /* 2D */
+   case 4: /* Rect */ return 2;
+   case 2: /* 3D */   return 3;
+   default:           return 0;
+   }
+}
+
+static bool
+mod_lower_sample_proj(struct spv_mod *m)
+{
+   bool any = false;
+   for (size_t i = 0; i < m->funcs.len; ) {
+      uint32_t wc = m->funcs.w[i] >> 16;
+      uint32_t op = m->funcs.w[i] & 0xffffu;
+      if (is_sample_proj_op(op) && wc >= 5) {
+         any = true;
+         break;
+      }
+      i += wc ? wc : 1;
+   }
+   if (!any)
+      return false;
+
+   uint32_t t_f32 = mod_find_type_float(m, 32, true);
+   uint32_t c_f1 = mod_find_const_f32(m, t_f32, 1.0f);
+
+   struct spv_buf nf = {0};
+   bool changed = false;
+   for (size_t i = 0; i < m->funcs.len; ) {
+      uint32_t wc = m->funcs.w[i] >> 16;
+      uint32_t op = m->funcs.w[i] & 0xffffu;
+      if (is_sample_proj_op(op) && wc >= 5) {
+         uint32_t res_ty = m->funcs.w[i + 1];
+         uint32_t res_id = m->funcs.w[i + 2];
+         uint32_t simg = m->funcs.w[i + 3];
+         uint32_t coord = m->funcs.w[i + 4];
+         bool is_dref = (op == SpvOpImageSampleProjDrefImplicitLod ||
+                         op == SpvOpImageSampleProjDrefExplicitLod);
+
+         uint32_t cty = mod_lookup_val_type(m, coord);
+         uint32_t cop = 0, elem_ty = 0, ncomps = 0;
+         if (cty && lookup_type_info(m, cty, &cop, &elem_ty, &ncomps) &&
+             cop == SpvOpTypeVector && ncomps >= 2 && ncomps <= 4 &&
+             (!is_dref || wc >= 6)) {
+            uint32_t dim_n = mod_sampled_image_dim_comps(m, simg);
+            if (dim_n == 0 || dim_n >= ncomps)
+               dim_n = ncomps - 1;
+
+            uint32_t q_id = mod_new_id(m);
+            sb_emit(&nf, SpvOpCompositeExtract, 5, elem_ty, q_id, coord, dim_n);
+            uint32_t one_id = (elem_ty == t_f32) ? c_f1 : mod_find_const_f32(m, elem_ty, 1.0f);
+            uint32_t inv_q = mod_new_id(m);
+            sb_emit(&nf, SpvOpFDiv, 5, elem_ty, inv_q, one_id, q_id);
+
+            uint32_t new_coord = 0;
+            if (dim_n == 1) {
+               uint32_t c0 = mod_new_id(m);
+               sb_emit(&nf, SpvOpCompositeExtract, 5, elem_ty, c0, coord, 0);
+               new_coord = mod_new_id(m);
+               sb_emit(&nf, SpvOpFMul, 5, elem_ty, new_coord, c0, inv_q);
+            } else if (dim_n == 2) {
+               uint32_t v2_ty = mod_find_type_vec(m, elem_ty, 2);
+               uint32_t xy = mod_new_id(m);
+               sb_emit(&nf, SpvOpVectorShuffle, 7, v2_ty, xy, coord, coord, 0, 1);
+               new_coord = mod_new_id(m);
+               sb_emit(&nf, SpvOpVectorTimesScalar, 5, v2_ty, new_coord, xy, inv_q);
+            } else {
+               uint32_t v3_ty = mod_find_type_vec(m, elem_ty, 3);
+               uint32_t xyz = mod_new_id(m);
+               sb_emit(&nf, SpvOpVectorShuffle, 8, v3_ty, xyz, coord, coord, 0, 1, 2);
+               new_coord = mod_new_id(m);
+               sb_emit(&nf, SpvOpVectorTimesScalar, 5, v3_ty, new_coord, xyz, inv_q);
+            }
+
+            uint32_t new_op = op - 4u; /* Proj* (91..94) -> non-Proj (87..90) */
+            sb_push(&nf, ((uint32_t)wc << 16) | new_op);
+            sb_push(&nf, res_ty);
+            sb_push(&nf, res_id);
+            sb_push(&nf, simg);
+            sb_push(&nf, new_coord);
+            if (is_dref) {
+               uint32_t new_dref = mod_new_id(m);
+               /* Emit dref division right BEFORE the sample instruction — wait, we already
+                * pushed the sample header! Emit dref division first cleanly instead. */
+               nf.len -= 5;
+               sb_emit(&nf, SpvOpFMul, 5, elem_ty, new_dref, m->funcs.w[i + 5], inv_q);
+               sb_push(&nf, ((uint32_t)wc << 16) | new_op);
+               sb_push(&nf, res_ty);
+               sb_push(&nf, res_id);
+               sb_push(&nf, simg);
+               sb_push(&nf, new_coord);
+               sb_push(&nf, new_dref);
+               if (wc > 6)
+                  sb_append(&nf, &m->funcs.w[i + 6], wc - 6);
+            } else {
+               if (wc > 5)
+                  sb_append(&nf, &m->funcs.w[i + 5], wc - 5);
+            }
+            changed = true;
+            i += wc;
+            continue;
+         }
+      }
+      sb_append(&nf, &m->funcs.w[i], wc);
+      i += wc ? wc : 1;
+   }
+   sb_free(&m->funcs);
+   m->funcs = nf;
+   return changed;
+}
+
 bool
 maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
                           bool strip_index0,
@@ -1645,6 +1789,7 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
    bool is_compute = false;
    bool has_opname = false;
    bool has_tex_op = false;
+   bool has_sample_proj = false;
    bool has_vk14_spv = false;
    bool has_sg_rotate = false;
    for (size_t i = 5; i < nwords; ) {
@@ -1674,6 +1819,8 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
          has_opname = true;
       if (is_tex_vec4_op(op))
          has_tex_op = true;
+      if (is_sample_proj_op(op))
+         has_sample_proj = true;
       i += wc;
    }
    bool strip_cs_ssbo_cap = is_compute && has_ssbo_dyn_cap;
@@ -1692,7 +1839,7 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
    }
 
    if (!strip_dual_fallback && !need_pv && !strip_cs_ssbo_cap && !has_opname &&
-       !need_spv14_lower && !has_tex_op && !has_vk14_spv && !has_sg_rotate)
+       !need_spv14_lower && !has_tex_op && !has_sample_proj && !has_vk14_spv && !has_sg_rotate)
       return true;
 
    struct spv_mod m;
@@ -1943,6 +2090,9 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
          changed |= mod_wrap_per_vertex_group(&m, SpvSCOutput, true);
       }
    }
+
+   if (has_sample_proj)
+      changed |= mod_lower_sample_proj(&m);
 
    if (has_tex_op)
       changed |= mod_fix_single_nonzero_tex_channel(&m);
