@@ -1,0 +1,13 @@
+[Unit]
+Description=Maleoon 910 Graphics Mode Switcher (GRUB maleoon.mode=zink)
+DefaultDependencies=no
+After=local-fs.target
+Before=basic.target systemd-user-sessions.service plasmalogin.service display-manager.service maleoon910-flatpak-gl.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/maleoon-graphics-mode.sh
+
+[Install]
+WantedBy=sysinit.target

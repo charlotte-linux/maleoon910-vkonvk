@@ -1,0 +1,11 @@
+[Unit]
+Description=Maleoon 910 Pure-Zink Auto-Rollback Watchdog
+After=multi-user.target
+ConditionPathExists=/run/maleoon-zink-watchdog-sec
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/maleoon-zink-watchdog.sh
+
+[Install]
+WantedBy=multi-user.target
