@@ -20,6 +20,7 @@ F_VK="/etc/vulkan/icd.d/maleoon_vulkan.json"
 F_EGL="/usr/share/glvnd/egl_vendor.d/10_maleoon910.json"
 F_GBM="/usr/lib64/gbm/hisi-dpu_gbm.so"
 F_ENV="/etc/environment.d/90-kwin-hisi-drm.conf"
+F_DRIRC="/usr/share/drirc.d/90-maleoon910-zink.conf"
 F_OUR_ICD="/usr/share/vulkan/icd.d/maleoon910_vkonvk_icd.json"
 F_DEFAULT_ZINK="/etc/maleoon910-zink-default"
 RUN_WD_FILE="/run/maleoon-zink-watchdog-sec"
@@ -63,16 +64,15 @@ apply_pure_zink() {
 
     if ! grep -q "pure upstream Mesa Zink" "$F_ENV" 2>/dev/null || \
        ! grep -q "^MESA_LOADER_DRIVER_OVERRIDE=zink$" "$F_ENV" 2>/dev/null || \
-       grep -q "stays on kmsro" "$F_ENV" 2>/dev/null; then
+       grep -q "cap_sys_nice\|stays on kmsro" "$F_ENV" 2>/dev/null; then
         cat > "$F_ENV" << 'EOF'
 # Kirin 9000C (Maleoon 910 / charlotte-dpu) pure upstream Mesa Zink session defaults.
 # Managed by maleoon-graphics-mode / switch_system_zink.sh.
 # - KWIN_DRM_USE_MODIFIERS=0: use linear scanout BOs on charlotte-dpu
 # - KWIN_DISABLE_VULKAN=1: use KWin's mature OpenGL/Zink compositor backend
-# - MESA_LOADER_DRIVER_OVERRIDE=zink: bypasses Mesa kmsro/renderonly on BOTH
-#   renderD128 clients (avoiding CREATE_DUMB EACCES and renderonly_scanout_destroy
-#   DESTROY_DUMB EACCES GEM handle leak) and kwin_wayland (CMA scanout backed by
-#   maleoon910-vkonvk's maleoon_try_alloc_cma_scanout).
+# - MESA_LOADER_DRIVER_OVERRIDE=zink: fast-paths Wayland/surfaceless EGL Zink init
+#   (while /usr/share/drirc.d/90-maleoon910-zink.conf cleanly selects zink for
+#   kernel_driver="hisi-dpu" even in cap_sys_nice=ep kwin_wayland without touching RPM binaries).
 # - XWAYLAND_NO_GLAMOR intentionally omitted: hardware Xwayland Glamor + DRI3 + GLX 4.0 enabled!
 KWIN_DRM_USE_MODIFIERS=0
 KWIN_DISABLE_VULKAN=1
@@ -82,21 +82,29 @@ EOF
         changed=1
     fi
 
-    # Upstream Mesa 26.3.2 kmsro/renderonly leaks 100% of imported Wayland DMA-BUFs
-    # on /dev/dri/renderD128 (renderonly_scanout_destroy calls DESTROY_DUMB -> EACCES).
-    # Removing cap_sys_nice lets kwin_wayland honor MESA_LOADER_DRIVER_OVERRIDE=zink
-    # via secure_getenv() and bypass kmsro completely (zero leak).
-    if [[ -x /usr/bin/kwin_wayland ]] && command -v getcap >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
-        if getcap /usr/bin/kwin_wayland 2>/dev/null | grep -q "cap_sys_nice"; then
-            setcap -r /usr/bin/kwin_wayland 2>/dev/null || true
-            log_msg "Cleared cap_sys_nice on /usr/bin/kwin_wayland so pure Zink bypasses kmsro renderD128 leak"
-            changed=1
-        fi
+    # Standard Mesa drirc.d rule: loader_get_dri_config_driver() applies even to
+    # privileged cap_sys_nice=ep kwin_wayland (unlike secure_getenv()), cleanly
+    # selecting zink for kernel_driver="hisi-dpu" so kmsro/renderonly's renderD128
+    # DESTROY_DUMB EACCES GEM handle leak is completely bypassed without touching
+    # /usr/bin/kwin_wayland and surviving all dnf kwin/mesa upgrades.
+    if [[ ! -f "$F_DRIRC" ]] || ! grep -q 'kernel_driver="hisi-dpu"' "$F_DRIRC" 2>/dev/null; then
+        install -d -m 755 "$(dirname "$F_DRIRC")"
+        cat > "$F_DRIRC" << 'EOF'
+<driconf>
+    <device driver="loader" kernel_driver="hisi-dpu">
+        <application name="Default">
+            <option name="dri_driver" value="zink" />
+        </application>
+    </device>
+</driconf>
+EOF
+        chmod 644 "$F_DRIRC"
+        changed=1
     fi
 
     if [[ "$changed" == "1" ]]; then
         /usr/sbin/ldconfig 2>/dev/null || true
-        command -v restorecon >/dev/null 2>&1 && restorecon /etc/ld.so.cache "$F_ENV" 2>/dev/null || true
+        command -v restorecon >/dev/null 2>&1 && restorecon /etc/ld.so.cache "$F_ENV" "$F_DRIRC" 2>/dev/null || true
     fi
     return 0
 }
@@ -112,16 +120,14 @@ apply_compat_layer() {
         fi
     done
 
+    if [[ -f "$F_DRIRC" ]]; then
+        rm -f "$F_DRIRC"
+        changed=1
+    fi
+
     if [[ -f "$BACKUP_DIR/90-kwin-hisi-drm.conf" ]]; then
         if [[ ! -f "$F_ENV" ]] || grep -q "pure upstream Mesa Zink" "$F_ENV" 2>/dev/null; then
             cp -a "$BACKUP_DIR/90-kwin-hisi-drm.conf" "$F_ENV"
-            changed=1
-        fi
-    fi
-
-    if [[ -x /usr/bin/kwin_wayland ]] && command -v getcap >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
-        if ! getcap /usr/bin/kwin_wayland 2>/dev/null | grep -q "cap_sys_nice"; then
-            setcap cap_sys_nice=ep /usr/bin/kwin_wayland 2>/dev/null || true
             changed=1
         fi
     fi
