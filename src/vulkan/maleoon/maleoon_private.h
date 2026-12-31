@@ -86,6 +86,7 @@ struct maleoon_queue {
    struct vk_queue vk;
    struct maleoon_device *device;
    VkQueue dispatch_handle;
+   simple_mtx_t submit_mutex;
 };
 
 VK_DEFINE_HANDLE_CASTS(maleoon_queue, vk.base, VkQueue,

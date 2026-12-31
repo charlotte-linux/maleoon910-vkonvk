@@ -7,7 +7,7 @@
 #
 # Usage:
 #   sudo ./scripts/switch_system_zink.sh enable        # switch system default to pure Mesa Zink
-#   sudo ./scripts/switch_system_zink.sh test [sec]    # enable + arm auto-rollback boot watchdog (default 150s)
+#   sudo ./scripts/switch_system_zink.sh test [sec]    # enable + arm auto-rollback boot watchdog (default 75s)
 #   sudo ./scripts/switch_system_zink.sh confirm       # disarm watchdog once pure Zink desktop is confirmed working
 #   sudo ./scripts/switch_system_zink.sh restore       # rollback to maleoon910-wayland-compat
 #   ./scripts/switch_system_zink.sh status             # show current active mode
@@ -103,13 +103,14 @@ test)
         echo "ERROR: Run with sudo: sudo $0 test [seconds]" >&2
         exit 1
     fi
-    timeout_sec="${2:-150}"
+    timeout_sec="${2:-75}"
     do_enable
 
     WD_SCRIPT="$BACKUP_DIR/watchdog-restore.sh"
     cat > "$WD_SCRIPT" << EOF
 #!/usr/bin/env bash
 set -u
+echo "<3>maleoon-zink-watchdog: Unconfirmed boot after ${timeout_sec}s; restoring maleoon910-wayland-compat and rebooting" > /dev/kmsg 2>/dev/null || true
 logger -t maleoon-zink-watchdog "Unconfirmed boot after ${timeout_sec}s; restoring maleoon910-wayland-compat and rebooting"
 cp -a "${BACKUP_DIR}/maleoon_vulkan.json" "${F_VK}" 2>/dev/null || true
 cp -a "${BACKUP_DIR}/10_maleoon910.json" "${F_EGL}" 2>/dev/null || true
@@ -138,7 +139,7 @@ Description=Maleoon 910 Pure-Zink Auto-Rollback Watchdog Timer (${timeout_sec}s)
 
 [Timer]
 OnBootSec=${timeout_sec}s
-AccuracySec=5s
+AccuracySec=1s
 Unit=maleoon-zink-watchdog.service
 
 [Install]

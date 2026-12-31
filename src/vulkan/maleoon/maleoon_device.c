@@ -422,6 +422,7 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
             vk_free(&dev->vk.alloc, q);
             goto fail_queues;
          }
+         simple_mtx_init(&q->submit_mutex, mtx_plain);
          if (!dev->graphics_queue)
             dev->graphics_queue = q;
       }
@@ -494,6 +495,7 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
 fail_queues:
    vk_foreach_queue_safe(iter, &dev->vk) {
       struct maleoon_queue *q = (struct maleoon_queue *)iter;
+      simple_mtx_destroy(&q->submit_mutex);
       vk_queue_finish(&q->vk);
       vk_free(&dev->vk.alloc, q);
    }
@@ -608,6 +610,7 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_foreach_queue_safe(iter, &dev->vk) {
       struct maleoon_queue *q = (struct maleoon_queue *)iter;
+      simple_mtx_destroy(&q->submit_mutex);
       vk_queue_finish(&q->vk);
       vk_free(&dev->vk.alloc, q);
    }
@@ -879,8 +882,12 @@ maleoon_QueueSubmit(VkQueue _queue, uint32_t submitCount,
                     const VkSubmitInfo *pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(maleoon_queue, q, _queue);
-   if (submitCount == 0)
-      return q->device->dispatch_table.QueueSubmit(q->dispatch_handle, 0, NULL, fence);
+   if (submitCount == 0) {
+      simple_mtx_lock(&q->submit_mutex);
+      VkResult r = q->device->dispatch_table.QueueSubmit(q->dispatch_handle, 0, NULL, fence);
+      simple_mtx_unlock(&q->submit_mutex);
+      return r;
+   }
 
    VkSubmitInfo *subs = calloc(submitCount, sizeof(VkSubmitInfo));
    uint32_t total_cbs = 0;
@@ -901,8 +908,10 @@ maleoon_QueueSubmit(VkQueue _queue, uint32_t submitCount,
       }
    }
 
+   simple_mtx_lock(&q->submit_mutex);
    VkResult r = q->device->dispatch_table.QueueSubmit(q->dispatch_handle,
                                                       submitCount, subs, fence);
+   simple_mtx_unlock(&q->submit_mutex);
    free(cbs);
    free(subs);
    return r;
@@ -916,8 +925,12 @@ maleoon_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    PFN_vkQueueSubmit2 fn = q->device->dispatch_table.QueueSubmit2;
    if (!fn)
       return VK_ERROR_EXTENSION_NOT_PRESENT;
-   if (submitCount == 0)
-      return fn(q->dispatch_handle, 0, NULL, fence);
+   if (submitCount == 0) {
+      simple_mtx_lock(&q->submit_mutex);
+      VkResult r = fn(q->dispatch_handle, 0, NULL, fence);
+      simple_mtx_unlock(&q->submit_mutex);
+      return r;
+   }
 
    VkSubmitInfo2 *subs = calloc(submitCount, sizeof(VkSubmitInfo2));
    uint32_t total_cbs = 0;
@@ -940,7 +953,9 @@ maleoon_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
       }
    }
 
+   simple_mtx_lock(&q->submit_mutex);
    VkResult r = fn(q->dispatch_handle, submitCount, subs, fence);
+   simple_mtx_unlock(&q->submit_mutex);
    free(cbis);
    free(subs);
    return r;
@@ -963,8 +978,10 @@ maleoon_AcquireNextImage2KHR(VkDevice _device,
          .signalSemaphoreCount = pAcquireInfo->semaphore ? 1 : 0,
          .pSignalSemaphores = pAcquireInfo->semaphore ? &pAcquireInfo->semaphore : NULL,
       };
+      simple_mtx_lock(&dev->graphics_queue->submit_mutex);
       VkResult sr = dev->dispatch_table.QueueSubmit(
          dev->graphics_queue->dispatch_handle, 1, &si, pAcquireInfo->fence);
+      simple_mtx_unlock(&dev->graphics_queue->submit_mutex);
       if (sr != VK_SUCCESS)
          return sr;
    }
@@ -1002,6 +1019,18 @@ maleoon_find_process_card0_fd(void)
    if (stat("/dev/dri/card0", &card_st) != 0 || !S_ISCHR(card_st.st_mode))
       return -1;
 
+   /* Direct fstat() scan avoids any /proc/self/fd permission/dumpable quirks
+    * under cap_sys_nice=ep compositors like kwin_wayland. */
+   for (int fd = 3; fd < 1024; fd++) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) &&
+          st.st_rdev == card_st.st_rdev) {
+         int fl = fcntl(fd, F_GETFL);
+         if (fl >= 0 && (fl & O_ACCMODE) == O_RDWR)
+            return fd;
+      }
+   }
+
    DIR *dir = opendir("/proc/self/fd");
    if (!dir)
       return -1;
@@ -1014,7 +1043,7 @@ maleoon_find_process_card0_fd(void)
          continue;
       char *end = NULL;
       long fd = strtol(ent->d_name, &end, 10);
-      if (!end || *end != '\0' || fd < 0 || fd == self_dir_fd)
+      if (!end || *end != '\0' || fd < 1024 || fd == self_dir_fd)
          continue;
       struct stat st;
       if (fstat((int)fd, &st) == 0 && S_ISCHR(st.st_mode) &&
@@ -1043,6 +1072,8 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    bool need_rewrite = (ci.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) || is_bc;
    bool has_ext_dmabuf = false;
    bool wsi_scanout = false;
+   bool has_explicit_mod = false;
+   VkDeviceSize explicit_pitch0 = 0;
 
    if (is_bc) {
       ci.format = maleoon_bc_backing_format(ci.format);
@@ -1068,8 +1099,15 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
          if (wsi_ci->scanout)
             wsi_scanout = true;
          need_rewrite = true;
+      } else if (n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT) {
+         const VkImageDrmFormatModifierExplicitCreateInfoEXT *exp_m =
+            (const VkImageDrmFormatModifierExplicitCreateInfoEXT *)n;
+         if (exp_m->drmFormatModifierPlaneCount >= 1 && exp_m->pPlaneLayouts) {
+            has_explicit_mod = true;
+            explicit_pitch0 = exp_m->pPlaneLayouts[0].rowPitch;
+         }
+         need_rewrite = true;
       } else if (n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT ||
-                 n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT ||
                  n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR ||
                  (is_bc && n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)) {
          need_rewrite = true;
@@ -1136,6 +1174,24 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       r = dev->dispatch_table.CreateImage(dev->dispatch_handle, &ci, NULL, pImage);
    }
 
+   /* Reject explicit DRM modifier imports whose rowPitch mismatches Maleoon 910's
+    * hardware 512-byte linear alignment (e.g. unaligned 64x64 dumb cursor BOs with
+    * pitch=256 vs Maleoon required pitch=512). Failing cleanly avoids GPU MMU
+    * page faults and lets Mesa/KWin fall back cleanly. */
+   if (r == VK_SUCCESS && has_explicit_mod && explicit_pitch0 > 0 && pImage && *pImage) {
+      VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
+      VkSubresourceLayout lay = {0};
+      dev->dispatch_table.GetImageSubresourceLayout(dev->dispatch_handle, *pImage, &sub, &lay);
+      if (lay.rowPitch > 0 && lay.rowPitch != explicit_pitch0) {
+         MLOG("CreateImage(explicit mod) pitch mismatch %ux%u fmt=%d: explicit=%llu != hvgr=%llu -> rejecting",
+              pCreateInfo->extent.width, pCreateInfo->extent.height, pCreateInfo->format,
+              (unsigned long long)explicit_pitch0, (unsigned long long)lay.rowPitch);
+         dev->dispatch_table.DestroyImage(dev->dispatch_handle, *pImage, NULL);
+         *pImage = VK_NULL_HANDLE;
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      }
+   }
+
    if (r == VK_SUCCESS && pImage && *pImage) {
       simple_mtx_lock(&dev->state_mutex);
       for (int i = 0; i < MALEOON_MAX_IMGS; i++) {
@@ -1181,6 +1237,11 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
             em->height = pCreateInfo->extent.height;
             _mesa_hash_table_u64_insert(dev->export_img_map, (uint64_t)(uintptr_t)*pImage, em);
          }
+      } else if (has_ext_dmabuf) {
+         MLOG("CreateImage(ext_dmabuf) skipped CMA cand: %ux%u fmt=%d til=%d mips=%u layers=%u samp=%u wsi_scan=%d bc=%d img=%p",
+              pCreateInfo->extent.width, pCreateInfo->extent.height, pCreateInfo->format,
+              pCreateInfo->tiling, pCreateInfo->mipLevels, pCreateInfo->arrayLayers,
+              pCreateInfo->samples, wsi_scanout, is_bc, (void *)*pImage);
       }
       simple_mtx_unlock(&dev->state_mutex);
    }
@@ -1452,8 +1513,10 @@ maleoon_try_alloc_cma_scanout(struct maleoon_device *dev,
                               VkDeviceMemory *pMemory)
 {
    int card_fd = maleoon_find_process_card0_fd();
-   if (card_fd < 0)
+   if (card_fd < 0) {
+      MLOG("CMA scanout skip: no open card0 fd in process (%ux%u fmt=%d)", em->width, em->height, em->format);
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
 
    VkImageSubresource sub = {
       .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1467,17 +1530,24 @@ maleoon_try_alloc_cma_scanout(struct maleoon_device *dev,
    dev->dispatch_table.GetImageMemoryRequirements(dev->dispatch_handle, img, &req);
 
    VkDeviceSize alloc_sz = MAX2(pAllocateInfo->allocationSize, req.size);
-   if (lay.offset != 0 || lay.rowPitch < 4 || (lay.rowPitch % 4) != 0 || alloc_sz == 0)
+   if (lay.offset != 0 || lay.rowPitch < 4 || (lay.rowPitch % 4) != 0 || alloc_sz == 0) {
+      MLOG("CMA scanout skip: layout off=%llu pitch=%llu alloc_sz=%llu",
+           (unsigned long long)lay.offset, (unsigned long long)lay.rowPitch, (unsigned long long)alloc_sz);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
 
    struct drm_mode_create_dumb dumb = {0};
    dumb.width = (uint32_t)(lay.rowPitch / 4);
    dumb.height = (uint32_t)((alloc_sz + lay.rowPitch - 1) / lay.rowPitch);
    dumb.bpp = 32;
-   if (ioctl(card_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) != 0)
+   if (ioctl(card_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) != 0) {
+      MLOG("CMA scanout skip: CREATE_DUMB failed errno=%d on card_fd=%d", errno, card_fd);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
 
    if (dumb.pitch != lay.rowPitch || dumb.size < alloc_sz) {
+      MLOG("CMA scanout skip: pitch/size mismatch dumb=(%u,%llu) vk=(%llu,%llu)",
+           dumb.pitch, (unsigned long long)dumb.size, (unsigned long long)lay.rowPitch, (unsigned long long)alloc_sz);
       struct drm_mode_destroy_dumb dd = { .handle = dumb.handle };
       ioctl(card_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -1579,6 +1649,7 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
    bool need = false;
    bool export_dmabuf = false;
    bool has_import_fd = false;
+   int import_fd = -1;
    VkImage dedicated_img = VK_NULL_HANDLE;
 
    for (const VkBaseInStructure *n = (const VkBaseInStructure *)pAllocateInfo->pNext; n; n = n->pNext) {
@@ -1591,10 +1662,10 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
             export_dmabuf = true;
          }
       } else if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) {
+         const VkImportMemoryFdInfoKHR *imp = (const VkImportMemoryFdInfoKHR *)n;
          has_import_fd = true;
-         if (((const VkImportMemoryFdInfoKHR *)n)->handleType ==
-             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
-            need = true;
+         import_fd = imp->fd;
+         need = true;
       } else if (n->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
          dedicated_img = ((const VkMemoryDedicatedAllocateInfo *)n)->image;
       } else if (n->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
@@ -1607,11 +1678,12 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
 
    /* On Kirin 9000C (charlotte-dpu without SMMU), primary KMS scanout requires
     * physically contiguous single-segment CMA GEM objects. When a KMS compositor
-    * allocates a dedicated exportable linear 2D scanout image, back it with a
+    * allocates a dedicated exportable linear 2D scanout image directly (e.g.
+    * MESA_LOADER_DRIVER_OVERRIDE=zink bypassing kmsro), back it with a
     * contiguous CMA dumb buffer from the compositor's own card0 fd and import it
     * into Maleoon 910 for zero-copy hardware scanout. */
-   if (export_dmabuf && !has_import_fd && dedicated_img != VK_NULL_HANDLE &&
-       dev->export_img_map && dev->cma_mem_map) {
+   if (export_dmabuf && !has_import_fd && dev->export_img_map && dev->cma_mem_map &&
+       dedicated_img != VK_NULL_HANDLE) {
       struct maleoon_export_img_meta em_copy = {0};
       bool is_cand = false;
       simple_mtx_lock(&dev->state_mutex);
@@ -1628,11 +1700,37 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
                                                      &em_copy, pMemory);
          if (cr == VK_SUCCESS)
             return VK_SUCCESS;
+         MLOG("CMA scanout fallback to hvgr: cr=%d (%ux%u fmt=%d)", cr,
+              em_copy.width, em_copy.height, em_copy.format);
       }
    }
 
    if (!need)
       return dev->dispatch_table.AllocateMemory(dev->dispatch_handle, pAllocateInfo, NULL, pMemory);
+
+   /* Guard against importing a DMA-BUF smaller than the GPU image/memory size
+    * (prevents GPU MMU out-of-bounds faults on mismatched dumb buffers). */
+   if (has_import_fd && import_fd >= 0) {
+      off_t fsz = lseek(import_fd, 0, SEEK_END);
+      if (fsz > 0) {
+         lseek(import_fd, 0, SEEK_SET);
+         if ((VkDeviceSize)fsz < pAllocateInfo->allocationSize) {
+            MLOG("AllocateMemory(import fd=%d) undersized dmabuf: fd_size=%lld < alloc_size=%llu -> rejecting",
+                 import_fd, (long long)fsz, (unsigned long long)pAllocateInfo->allocationSize);
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         }
+      }
+   }
+
+   /* Preserve a dup of any imported DMA-BUF/opaque FD BEFORE calling libhvgr.so
+    * (which consumes imp->fd on VK_SUCCESS). Together with stripping co-chained
+    * VkExportMemoryAllocateInfo below, this works around a critical libhvgr.so
+    * bug where chaining EXPORT+IMPORT in the same VkMemoryAllocateInfo causes
+    * libhvgr.so to silently ignore the import FD and allocate a blank hvgr BO —
+    * breaking BOTH Zink DMA-BUF Wayland texture import AND kmsro CMA scanout! */
+   int saved_import_fd = -1;
+   if (has_import_fd && import_fd >= 0 && dev->cma_mem_map)
+      saved_import_fd = fcntl(import_fd, F_DUPFD_CLOEXEC, 0);
 
    VkMemoryAllocateInfo ai = *pAllocateInfo;
    struct { uint8_t buf[64]; } copies[8];
@@ -1643,9 +1741,22 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
    for (const VkBaseInStructure *n = (const VkBaseInStructure *)pAllocateInfo->pNext; n; n = n->pNext) {
       if (n->sType == VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA)
          continue;
+      if (has_import_fd && n->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
+         continue;
       if (ncopies >= 8)
          break;
-      memcpy(copies[ncopies].buf, n, 48);
+
+      size_t csz = 48;
+      if (n->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
+         csz = sizeof(VkExportMemoryAllocateInfo);
+      else if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR)
+         csz = sizeof(VkImportMemoryFdInfoKHR);
+      else if (n->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+         csz = sizeof(VkMemoryDedicatedAllocateInfo);
+      else if (n->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+         csz = sizeof(VkMemoryAllocateFlagsInfo);
+
+      memcpy(copies[ncopies].buf, n, csz);
       VkBaseOutStructure *c = (VkBaseOutStructure *)copies[ncopies].buf;
       c->pNext = NULL;
       if (c->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) {
@@ -1662,7 +1773,33 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
       ncopies++;
    }
    ai.pNext = head;
-   return dev->dispatch_table.AllocateMemory(dev->dispatch_handle, &ai, NULL, pMemory);
+   VkResult r = dev->dispatch_table.AllocateMemory(dev->dispatch_handle, &ai, NULL, pMemory);
+
+   if (saved_import_fd >= 0) {
+      if (r == VK_SUCCESS && pMemory && *pMemory) {
+         VkDeviceSize map_sz = pAllocateInfo->allocationSize;
+         off_t fsz = lseek(saved_import_fd, 0, SEEK_END);
+         if (fsz > 0) {
+            lseek(saved_import_fd, 0, SEEK_SET);
+            map_sz = (VkDeviceSize)fsz;
+         }
+         struct maleoon_cma_mem *cm = calloc(1, sizeof(*cm));
+         if (cm) {
+            cm->dmabuf_fd = saved_import_fd;
+            cm->size = map_sz;
+            simple_mtx_lock(&dev->state_mutex);
+            _mesa_hash_table_u64_insert(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory, cm);
+            simple_mtx_unlock(&dev->state_mutex);
+            MLOG("Tracked imported dmabuf fd=%d (saved=%d size=%llu) mem=%p",
+                 import_fd, saved_import_fd, (unsigned long long)map_sz, (void *)*pMemory);
+         } else {
+            close(saved_import_fd);
+         }
+      } else {
+         close(saved_import_fd);
+      }
+   }
+   return r;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1888,9 +2025,21 @@ maleoon_GetSemaphoreFdKHR(VkDevice _device, const VkSemaphoreGetFdInfoKHR *pGetF
             valid_sync_file = true;
       }
       if (!valid_sync_file) {
-         MLOG("GetSemaphoreFdKHR(SYNC_FD) vendor fd=%d not a valid sync_file -> exporting signaled sync_file", fd);
+         static bool logged_sync_fallback = false;
+         if (!logged_sync_fallback) {
+            MLOG("GetSemaphoreFdKHR(SYNC_FD) vendor fd=%d not a valid sync_file -> QueueWaitIdle + signaled sync_file", fd);
+            logged_sync_fallback = true;
+         }
          if (fd >= 0)
             close(fd);
+         /* Wait for submitted GPU rendering to complete before handing a
+          * signaled sync_file to Wayland/DRM consumers (prevents tearing and
+          * incomplete tiles when libhvgr.so cannot export a real sync_file). */
+         if (dev->graphics_queue && dev->dispatch_table.QueueWaitIdle) {
+            simple_mtx_lock(&dev->graphics_queue->submit_mutex);
+            dev->dispatch_table.QueueWaitIdle(dev->graphics_queue->dispatch_handle);
+            simple_mtx_unlock(&dev->graphics_queue->submit_mutex);
+         }
          fd = maleoon_export_signaled_sync_fd(dev);
       }
    }

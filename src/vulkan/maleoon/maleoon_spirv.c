@@ -67,6 +67,12 @@ enum {
    SpvOpVectorShuffle          = 79,
    SpvOpCompositeConstruct     = 80,
    SpvOpCompositeExtract       = 81,
+   SpvOpImageSampleImplicitLod = 87,
+   SpvOpImageSampleExplicitLod = 88,
+   SpvOpImageSampleProjImplicitLod = 91,
+   SpvOpImageSampleProjExplicitLod = 92,
+   SpvOpImageFetch             = 95,
+   SpvOpImageGather            = 96,
    SpvOpImageRead              = 98,
    SpvOpConvertFToU            = 109,
    SpvOpConvertFToS            = 110,
@@ -1162,6 +1168,263 @@ mod_wrap_per_vertex_group(struct spv_mod *m, uint32_t sc, bool is_vtx_array)
    return true;
 }
 
+static bool
+is_tex_vec4_op(uint32_t op)
+{
+   return op == SpvOpImageSampleImplicitLod ||
+          op == SpvOpImageSampleExplicitLod ||
+          op == SpvOpImageSampleProjImplicitLod ||
+          op == SpvOpImageSampleProjExplicitLod ||
+          op == SpvOpImageFetch ||
+          op == SpvOpImageGather ||
+          op == SpvOpImageRead;
+}
+
+/* Workaround for libhvgr.so (BiSheng/cmpbe) dead-channel-elimination bug:
+ * When a vec4 texture read (OpImageSample* / OpImageFetch / OpImageGather /
+ * OpImageRead) has ONLY ONE non-zero channel (.y, .z, or .w) consumed while
+ * all other channels are dead, cmpbe lowers the texture load incorrectly and
+ * returns uninitialized register garbage (corrupting e.g. Qt6 distance-field
+ * GL_ALPHA text glyphs and any shader reading only .g / .b / .a).
+ *
+ * Fix: anchor channel 0 live via a bit-exact, NaN/Inf/int-safe select:
+ *   %c0  = OpCompositeExtract %elem %tex 0
+ *   %b0  = OpBitcast %u32 %c0           (when %elem != %u32)
+ *   %or1 = OpBitwiseOr %u32 %b0 %u1     (always non-zero for all 32-bit values)
+ *   %nz  = OpINotEqual %bool %or1 %u0   (always true, defeats cmpbe DCE)
+ *   %dst = OpSelect %elem %nz %raw_k %c0
+ */
+static bool
+mod_fix_single_nonzero_tex_channel(struct spv_mod *m)
+{
+   struct tex_cand {
+      uint32_t res_id;
+      uint32_t v4_ty;
+      uint32_t elem_ty;
+      bool elem_is_u32;
+      uint32_t used_mask;
+      bool other_use;
+      bool has_shuffle;
+      uint32_t c0_id;
+      uint32_t nz_id;
+      uint32_t shuf_v4_id;
+   };
+
+   size_t cap = 32, n = 0;
+   struct tex_cand *cands = calloc(cap, sizeof(*cands));
+   if (!cands)
+      return false;
+
+   /* Pass 1: collect all 32-bit vec4 texture-read results */
+   for (size_t i = 0; i < m->funcs.len; ) {
+      uint32_t wc = m->funcs.w[i] >> 16;
+      uint32_t op = m->funcs.w[i] & 0xffffu;
+      if (is_tex_vec4_op(op) && wc >= 4) {
+         uint32_t rty = m->funcs.w[i + 1];
+         uint32_t rid = m->funcs.w[i + 2];
+         uint32_t top = 0, ta = 0, tb = 0;
+         if (lookup_type_info(m, rty, &top, &ta, &tb) &&
+             top == SpvOpTypeVector && tb == 4) {
+            uint32_t eop = 0, ea = 0, eb = 0;
+            if (lookup_type_info(m, ta, &eop, &ea, &eb) &&
+                ((eop == SpvOpTypeFloat && ea == 32) ||
+                 (eop == SpvOpTypeInt && ea == 32))) {
+               if (n == cap) {
+                  cap *= 2;
+                  struct tex_cand *nc = realloc(cands, cap * sizeof(*cands));
+                  if (!nc) { free(cands); return false; }
+                  cands = nc;
+               }
+               cands[n++] = (struct tex_cand){
+                  .res_id = rid,
+                  .v4_ty = rty,
+                  .elem_ty = ta,
+                  .elem_is_u32 = (eop == SpvOpTypeInt && eb == 0),
+               };
+            }
+         }
+      }
+      i += wc ? wc : 1;
+   }
+
+   if (n == 0) {
+      free(cands);
+      return false;
+   }
+
+   /* Pass 2: determine exact component usage mask for each candidate */
+   for (size_t i = 0; i < m->funcs.len; ) {
+      uint32_t wc = m->funcs.w[i] >> 16;
+      uint32_t op = m->funcs.w[i] & 0xffffu;
+      if (op == SpvOpLine || op == SpvOpNoLine || op == SpvOpLabel ||
+          op == SpvOpFunction || op == SpvOpFunctionEnd) {
+         i += wc ? wc : 1;
+         continue;
+      }
+
+      if (op == SpvOpCompositeExtract && wc >= 5) {
+         uint32_t src = m->funcs.w[i + 3];
+         uint32_t comp = m->funcs.w[i + 4];
+         for (size_t k = 0; k < n; k++) {
+            if (cands[k].res_id == src) {
+               if (wc == 5 && comp < 4)
+                  cands[k].used_mask |= (1u << comp);
+               else
+                  cands[k].other_use = true;
+               break;
+            }
+         }
+      } else if (op == SpvOpVectorShuffle && wc >= 6) {
+         uint32_t v1 = m->funcs.w[i + 3];
+         uint32_t v2 = m->funcs.w[i + 4];
+         for (size_t k = 0; k < n; k++) {
+            if (cands[k].res_id == v1 || cands[k].res_id == v2) {
+               cands[k].has_shuffle = true;
+               for (size_t j = 5; j < wc; j++) {
+                  uint32_t idx = m->funcs.w[i + j];
+                  if (cands[k].res_id == v1 && idx < 4)
+                     cands[k].used_mask |= (1u << idx);
+                  if (cands[k].res_id == v2 && idx >= 4 && idx < 8)
+                     cands[k].used_mask |= (1u << (idx - 4));
+               }
+            }
+         }
+      } else {
+         /* Skip operand 1 (result type) and operand 2 (result id) on defining tex op */
+         bool is_def = is_tex_vec4_op(op);
+         size_t start_j = is_def ? 3 : 1;
+         for (size_t j = start_j; j < wc; j++) {
+            uint32_t w = m->funcs.w[i + j];
+            for (size_t k = 0; k < n; k++) {
+               if (cands[k].res_id == w)
+                  cands[k].other_use = true;
+            }
+         }
+      }
+      i += wc ? wc : 1;
+   }
+
+   /* Filter to only candidates with single non-zero channel used (y, z, or w only) */
+   size_t need_count = 0;
+   for (size_t k = 0; k < n; k++) {
+      uint32_t um = cands[k].used_mask;
+      if (!cands[k].other_use && (um == 0x2u || um == 0x4u || um == 0x8u))
+         need_count++;
+      else
+         cands[k].res_id = 0;
+   }
+
+   if (need_count == 0) {
+      free(cands);
+      return false;
+   }
+
+   uint32_t t_bool = mod_find_type_bool(m);
+   uint32_t t_u32 = mod_find_type_int(m, 32, 0, true);
+   uint32_t c_u0 = mod_find_const_u32(m, t_u32, 0u, true);
+   uint32_t c_u1 = mod_find_const_u32(m, t_u32, 1u, true);
+
+   /* Pre-allocate anchor IDs for each affected texture read */
+   for (size_t k = 0; k < n; k++) {
+      if (!cands[k].res_id)
+         continue;
+      cands[k].c0_id = mod_new_id(m);
+      cands[k].nz_id = mod_new_id(m);
+      if (cands[k].has_shuffle)
+         cands[k].shuf_v4_id = mod_new_id(m);
+   }
+
+   /* Pass 3: rewrite functions cleanly */
+   struct spv_buf nf = {0};
+   for (size_t i = 0; i < m->funcs.len; ) {
+      uint32_t wc = m->funcs.w[i] >> 16;
+      uint32_t op = m->funcs.w[i] & 0xffffu;
+
+      if (is_tex_vec4_op(op) && wc >= 4) {
+         uint32_t rid = m->funcs.w[i + 2];
+         sb_append(&nf, &m->funcs.w[i], wc);
+         for (size_t k = 0; k < n; k++) {
+            if (cands[k].res_id == rid) {
+               /* Emit %c0 = extract 0; %nz = ((u32(%c0) | 1u) != 0u) */
+               sb_emit(&nf, SpvOpCompositeExtract, 5, cands[k].elem_ty, cands[k].c0_id, rid, 0);
+               uint32_t b0 = cands[k].c0_id;
+               if (!cands[k].elem_is_u32) {
+                  b0 = mod_new_id(m);
+                  sb_emit(&nf, SpvOpBitcast, 4, t_u32, b0, cands[k].c0_id);
+               }
+               uint32_t or1 = mod_new_id(m);
+               sb_emit(&nf, SpvOpBitwiseOr, 5, t_u32, or1, b0, c_u1);
+               sb_emit(&nf, SpvOpINotEqual, 5, t_bool, cands[k].nz_id, or1, c_u0);
+
+               if (cands[k].has_shuffle) {
+                  uint32_t ch = (cands[k].used_mask == 0x2u) ? 1u :
+                                (cands[k].used_mask == 0x4u) ? 2u : 3u;
+                  uint32_t raw_k = mod_new_id(m);
+                  sb_emit(&nf, SpvOpCompositeExtract, 5, cands[k].elem_ty, raw_k, rid, ch);
+                  uint32_t ak = mod_new_id(m);
+                  sb_emit(&nf, SpvOpSelect, 6, cands[k].elem_ty, ak, cands[k].nz_id, raw_k, cands[k].c0_id);
+                  uint32_t comps[4] = { cands[k].c0_id, cands[k].c0_id, cands[k].c0_id, cands[k].c0_id };
+                  comps[ch] = ak;
+                  sb_emit(&nf, SpvOpCompositeConstruct, 7, cands[k].v4_ty, cands[k].shuf_v4_id,
+                          comps[0], comps[1], comps[2], comps[3]);
+               }
+               break;
+            }
+         }
+         i += wc ? wc : 1;
+         continue;
+      }
+
+      if (op == SpvOpCompositeExtract && wc == 5) {
+         uint32_t rty = m->funcs.w[i + 1];
+         uint32_t dst = m->funcs.w[i + 2];
+         uint32_t src = m->funcs.w[i + 3];
+         uint32_t comp = m->funcs.w[i + 4];
+         struct tex_cand *hit = NULL;
+         for (size_t k = 0; k < n; k++) {
+            if (cands[k].res_id == src) { hit = &cands[k]; break; }
+         }
+         if (hit) {
+            uint32_t raw = mod_new_id(m);
+            sb_emit(&nf, SpvOpCompositeExtract, 5, rty, raw, src, comp);
+            sb_emit(&nf, SpvOpSelect, 6, rty, dst, hit->nz_id, raw, hit->c0_id);
+            i += wc;
+            continue;
+         }
+      }
+
+      if (op == SpvOpVectorShuffle && wc >= 6) {
+         uint32_t v1 = m->funcs.w[i + 3];
+         uint32_t v2 = m->funcs.w[i + 4];
+         uint32_t nv1 = v1, nv2 = v2;
+         for (size_t k = 0; k < n; k++) {
+            if (cands[k].res_id && cands[k].shuf_v4_id) {
+               if (v1 == cands[k].res_id) nv1 = cands[k].shuf_v4_id;
+               if (v2 == cands[k].res_id) nv2 = cands[k].shuf_v4_id;
+            }
+         }
+         if (nv1 != v1 || nv2 != v2) {
+            sb_push(&nf, m->funcs.w[i]);
+            sb_push(&nf, m->funcs.w[i + 1]);
+            sb_push(&nf, m->funcs.w[i + 2]);
+            sb_push(&nf, nv1);
+            sb_push(&nf, nv2);
+            sb_append(&nf, &m->funcs.w[i + 5], wc - 5);
+            i += wc;
+            continue;
+         }
+      }
+
+      sb_append(&nf, &m->funcs.w[i], wc);
+      i += wc ? wc : 1;
+   }
+
+   sb_free(&m->funcs);
+   m->funcs = nf;
+   free(cands);
+   return true;
+}
+
 bool
 maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
                           bool strip_index0,
@@ -1177,16 +1440,19 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
    bool has_ssbo_dyn_cap = false;
    bool is_compute = false;
    bool has_opname = false;
+   bool has_tex_op = false;
    for (size_t i = 5; i < nwords; ) {
       uint32_t wc = words[i] >> 16;
       uint32_t op = words[i] & 0xffffu;
-      if (wc == 0 || i + wc > nwords || op == SpvOpFunction) break;
+      if (wc == 0 || i + wc > nwords) break;
       if (op == SpvOpCapability && wc >= 2 && words[i + 1] == SpvCapStorageBufArrDynIdx)
          has_ssbo_dyn_cap = true;
       if (op == SpvOpEntryPoint && wc >= 4 && words[i + 1] == SpvExecGLCompute)
          is_compute = true;
       if (op == SpvOpName || op == SpvOpMemberName)
          has_opname = true;
+      if (is_tex_vec4_op(op))
+         has_tex_op = true;
       i += wc;
    }
    bool strip_cs_ssbo_cap = is_compute && has_ssbo_dyn_cap;
@@ -1204,7 +1470,7 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
       }
    }
 
-   if (!strip_dual_fallback && !need_pv && !strip_cs_ssbo_cap && !has_opname && !need_spv14_lower)
+   if (!strip_dual_fallback && !need_pv && !strip_cs_ssbo_cap && !has_opname && !need_spv14_lower && !has_tex_op)
       return true;
 
    struct spv_mod m;
@@ -1384,6 +1650,9 @@ maleoon_spv_base_sanitize(const uint32_t *words, size_t nwords,
          changed |= mod_wrap_per_vertex_group(&m, SpvSCOutput, true);
       }
    }
+
+   if (has_tex_op)
+      changed |= mod_fix_single_nonzero_tex_channel(&m);
 
    bool ok = true;
    if (changed)
@@ -2506,6 +2775,8 @@ maleoon_spv_rewrite_vs(const uint32_t *words, size_t nwords,
    sb_free(&m.funcs);
    m.funcs = new_funcs;
 
+   mod_fix_single_nonzero_tex_channel(&m);
+
    bool ok = mod_serialize(&m, out_words, out_nwords);
    mod_free(&m);
    return ok;
@@ -3015,6 +3286,8 @@ maleoon_spv_rewrite_fs_blend(const uint32_t *words, size_t nwords,
 
    sb_free(&m.funcs);
    m.funcs = new_funcs;
+
+   mod_fix_single_nonzero_tex_channel(&m);
 
    bool ok = mod_serialize(&m, out_words, out_nwords);
    mod_free(&m);
