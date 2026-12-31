@@ -24,14 +24,11 @@ modifying or redistributing proprietary vendor libraries.
 install -d %{buildroot}%{_libdir}/maleoon910-vkonvk
 install -d %{buildroot}%{_datadir}/vulkan/icd.d
 install -d %{buildroot}%{_bindir}
-install -d %{buildroot}/etc/ld.so.conf.d
 
 install -m 755 %{_sourcedir}/libvulkan_maleoon910.so \
     %{buildroot}%{_libdir}/maleoon910-vkonvk/libvulkan_maleoon910_vkonvk.so
 install -m 755 %{_sourcedir}/libmaleoon_cmpbe_shim_v200.so.15 \
     %{buildroot}%{_libdir}/maleoon910-vkonvk/libmaleoon_cmpbe_shim_v200.so.15
-
-echo "%{_libdir}/maleoon910-vkonvk" > %{buildroot}/etc/ld.so.conf.d/98-maleoon910-vkonvk.conf
 
 cat > %{buildroot}%{_datadir}/vulkan/icd.d/maleoon910_vkonvk_icd.json << 'EOF'
 {
@@ -57,19 +54,21 @@ chmod 755 %{buildroot}%{_bindir}/maleoon-zink
 %post
 if [ -f /usr/lib64/maleoon910/libhvgr.so ]; then
     python3 - /usr/lib64/maleoon910/libhvgr.so %{_libdir}/maleoon910-vkonvk/libhvgr.so << 'PYEOF'
-import shutil, sys
+import os, sys
 src, dst = sys.argv[1], sys.argv[2]
 old = b"libbishenggpucompiler_v200.so.15\x00"
 new = b"libmaleoon_cmpbe_shim_v200.so.15\x00"
-shutil.copy2(src, dst)
-with open(dst, "r+b") as f:
-    data = f.read()
-    if old in data:
-        f.seek(0)
-        f.write(data.replace(old, new))
+with open(src, "rb") as f:
+    raw = f.read()
+patched = raw.replace(old, new)
+tmp = f"{dst}.tmp.{os.getpid()}"
+with open(tmp, "wb") as f:
+    f.write(patched)
+os.chmod(tmp, 0o755)
+os.replace(tmp, dst)
 PYEOF
-    chmod 755 %{_libdir}/maleoon910-vkonvk/libhvgr.so
 fi
+rm -f /etc/ld.so.conf.d/98-maleoon910-vkonvk.conf %{_libdir}/maleoon910-vkonvk/libvulkan_maleoon910.so
 /sbin/ldconfig
 
 %preun
@@ -85,7 +84,6 @@ fi
 %{_libdir}/maleoon910-vkonvk/libmaleoon_cmpbe_shim_v200.so.15
 %{_datadir}/vulkan/icd.d/maleoon910_vkonvk_icd.json
 %{_bindir}/maleoon-zink
-/etc/ld.so.conf.d/98-maleoon910-vkonvk.conf
 
 %changelog
 * Thu Dec 31 2026 charlotte-linux <dev@charlotte-linux.org> - 0.4.0-1

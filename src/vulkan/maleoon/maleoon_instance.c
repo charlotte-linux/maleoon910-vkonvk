@@ -90,6 +90,27 @@ maleoon_vendor_init(void)
 
    char path_buf[PATH_MAX];
    const char *path = resolve_vendor_hvgr_path(path_buf, sizeof(path_buf));
+
+   /* Pre-load sibling libmaleoon_cmpbe_shim_v200.so.15 by absolute path so glibc
+    * resolves libhvgr.so's DT_NEEDED by DT_SONAME without requiring any global
+    * /etc/ld.so.conf.d entry (which would shadow /usr/lib64/maleoon910/libhvgr.so)
+    * or LD_LIBRARY_PATH (which is stripped under AT_SECURE=1 e.g. kwin_wayland). */
+   {
+      char dir_tmp[PATH_MAX];
+      char shim_path[PATH_MAX];
+      snprintf(dir_tmp, sizeof(dir_tmp), "%s", path);
+      snprintf(shim_path, sizeof(shim_path), "%s/libmaleoon_cmpbe_shim_v200.so.15",
+               dirname(dir_tmp));
+      if (access(shim_path, R_OK) == 0) {
+         void *shim = dlopen(shim_path, RTLD_LOCAL | RTLD_NOW | RTLD_NODELETE);
+         if (!shim) {
+            mesa_logw("maleoon-vkonvk: preload %s failed: %s", shim_path, dlerror());
+         } else {
+            MLOG("Preloaded cmpbe shim: %s", shim_path);
+         }
+      }
+   }
+
    MLOG("Loading vendor backend: %s", path);
 
    g_vendor_lib = dlopen(path, RTLD_LOCAL | RTLD_DEEPBIND | RTLD_NOW | RTLD_NODELETE);

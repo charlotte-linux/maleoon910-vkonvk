@@ -39,7 +39,7 @@ if [[ ! -f "$VENDOR_DIR/libhvgr.so" ]]; then
     exit 1
 fi
 
-install -d "$LIB_DIR" "$ICD_DIR" "$BIN_DIR" "$(dirname "$LDCONF_FILE")"
+install -d "$LIB_DIR" "$ICD_DIR" "$BIN_DIR"
 # Use atomic temp-file + rename for all shared libraries so live GUI processes
 # (kwin_wayland, plasmashell, browsers) holding mmap() on the old inode never hit SIGBUS.
 install -m 755 "$WORK_DIR/libvulkan_maleoon910.so" "$LIB_DIR/.libvulkan_maleoon910_vkonvk.so.tmp.$$"
@@ -73,9 +73,13 @@ os.chmod(tmp, 0o755)
 os.replace(tmp, dst)
 PYEOF
 
-echo "/usr/lib64/maleoon910-vkonvk" > "$LDCONF_FILE"
-chmod 644 "$LDCONF_FILE"
-[[ -z "${DESTDIR:-}" ]] && ldconfig
+# Remove legacy ld.so.conf.d entry and ldconfig-created SONAME symlink so
+# /usr/lib64/maleoon910-vkonvk/libhvgr.so never shadows /usr/lib64/maleoon910/libhvgr.so.
+# maleoon_vendor_init() preloads sibling libmaleoon_cmpbe_shim_v200.so.15 directly via dlopen().
+if [[ -f "$LDCONF_FILE" || -L "$LIB_DIR/libvulkan_maleoon910.so" ]]; then
+    rm -f "$LDCONF_FILE" "$LIB_DIR/libvulkan_maleoon910.so"
+    [[ -z "${DESTDIR:-}" ]] && ldconfig
+fi
 
 cat > "$ICD_DIR/maleoon910_vkonvk_icd.json" << 'EOF'
 {
@@ -100,9 +104,8 @@ exec "$@"
 EOF
 chmod 755 "$BIN_DIR/maleoon-zink"
 
-echo "[maleoon-vkonvk] Installed cleanly:"
+echo "[maleoon-vkonvk] Installed cleanly (zero ld.so.conf.d shadowing):"
 echo "  ICD lib : $LIB_DIR/libvulkan_maleoon910_vkonvk.so"
 echo "  ICD JSON: $ICD_DIR/maleoon910_vkonvk_icd.json"
-echo "  ld.so   : $LDCONF_FILE"
 echo "  Launcher: $BIN_DIR/maleoon-zink"
 echo "  Try: maleoon-zink eglinfo -p gbm -B"
