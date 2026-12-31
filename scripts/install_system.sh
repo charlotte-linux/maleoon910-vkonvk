@@ -40,25 +40,38 @@ if [[ ! -f "$VENDOR_DIR/libhvgr.so" ]]; then
 fi
 
 install -d "$LIB_DIR" "$ICD_DIR" "$BIN_DIR" "$(dirname "$LDCONF_FILE")"
-install -m 755 "$WORK_DIR/libvulkan_maleoon910.so" "$LIB_DIR/libvulkan_maleoon910_vkonvk.so"
-install -m 755 "$WORK_DIR/libmaleoon_cmpbe_shim_v200.so.15" "$LIB_DIR/libmaleoon_cmpbe_shim_v200.so.15"
+# Use atomic temp-file + rename for all shared libraries so live GUI processes
+# (kwin_wayland, plasmashell, browsers) holding mmap() on the old inode never hit SIGBUS.
+install -m 755 "$WORK_DIR/libvulkan_maleoon910.so" "$LIB_DIR/.libvulkan_maleoon910_vkonvk.so.tmp.$$"
+mv -f "$LIB_DIR/.libvulkan_maleoon910_vkonvk.so.tmp.$$" "$LIB_DIR/libvulkan_maleoon910_vkonvk.so"
+install -m 755 "$WORK_DIR/libmaleoon_cmpbe_shim_v200.so.15" "$LIB_DIR/.libmaleoon_cmpbe_shim_v200.so.15.tmp.$$"
+mv -f "$LIB_DIR/.libmaleoon_cmpbe_shim_v200.so.15.tmp.$$" "$LIB_DIR/libmaleoon_cmpbe_shim_v200.so.15"
 
-# Create host-local DT_NEEDED-redirected copy of libhvgr.so without modifying /usr/lib64/maleoon910/
+# Create host-local DT_NEEDED-redirected copy of libhvgr.so atomically (never overwrite in-place!)
 python3 - "$VENDOR_DIR/libhvgr.so" "$LIB_DIR/libhvgr.so" << 'PYEOF'
-import shutil, sys
+import os, sys
 src, dst = sys.argv[1], sys.argv[2]
 old = b"libbishenggpucompiler_v200.so.15\x00"
 new = b"libmaleoon_cmpbe_shim_v200.so.15\x00"
 assert len(old) == len(new) == 33
-shutil.copy2(src, dst)
-with open(dst, "r+b") as f:
-    data = f.read()
-    if old not in data:
-        sys.exit(f"ERROR: {old!r} not found in {dst}")
-    f.seek(0)
-    f.write(data.replace(old, new))
+with open(src, "rb") as f:
+    raw = f.read()
+if old not in raw:
+    sys.exit(f"ERROR: {old!r} not found in {src}")
+patched = raw.replace(old, new)
+if os.path.exists(dst):
+    try:
+        with open(dst, "rb") as f:
+            if f.read() == patched:
+                sys.exit(0)
+    except OSError:
+        pass
+tmp = f"{dst}.tmp.{os.getpid()}"
+with open(tmp, "wb") as f:
+    f.write(patched)
+os.chmod(tmp, 0o755)
+os.replace(tmp, dst)
 PYEOF
-chmod 755 "$LIB_DIR/libhvgr.so"
 
 echo "/usr/lib64/maleoon910-vkonvk" > "$LDCONF_FILE"
 chmod 644 "$LDCONF_FILE"

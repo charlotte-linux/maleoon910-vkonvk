@@ -104,20 +104,28 @@ maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key
    VkSubpassDependency self_dep = {
       .srcSubpass = 0,
       .dstSubpass = 0,
-      .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-      .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+      .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      (has_ds ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : 0),
+      .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                      (has_ds ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : 0),
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                       (has_ds ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0),
+      .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_SHADER_READ_BIT |
+                       (has_ds ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT : 0),
       .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
    };
+   bool want_self_dep = (k->n_color > 0) || has_ds;
    VkRenderPassCreateInfo rpci = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
       .attachmentCount = n_att,
       .pAttachments = n_att ? atts : NULL,
       .subpassCount = 1,
       .pSubpasses = &sp,
-      .dependencyCount = k->n_color ? 1 : 0,
-      .pDependencies = k->n_color ? &self_dep : NULL,
+      .dependencyCount = want_self_dep ? 1 : 0,
+      .pDependencies = want_self_dep ? &self_dep : NULL,
    };
 
    VkRenderPass rp = VK_NULL_HANDLE;
@@ -128,7 +136,15 @@ maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key
    }
 
    simple_mtx_lock(&dev->state_mutex);
-   if (dev->n_rps < MALEOON_MAX_RPS) {
+   if (dev->n_rps == dev->cap_rps) {
+      uint32_t new_cap = dev->cap_rps ? dev->cap_rps * 2 : 256;
+      struct maleoon_rp_entry *nr = realloc(dev->rps, new_cap * sizeof(*nr));
+      if (nr) {
+         dev->rps = nr;
+         dev->cap_rps = new_cap;
+      }
+   }
+   if (dev->n_rps < dev->cap_rps) {
       dev->rps[dev->n_rps].key = *k;
       dev->rps[dev->n_rps].rp = rp;
       dev->n_rps++;
@@ -173,20 +189,24 @@ maleoon_get_or_create_fb(struct maleoon_device *dev, VkRenderPass rp,
    }
 
    simple_mtx_lock(&dev->state_mutex);
-   if (dev->n_fbs == MALEOON_MAX_FBS) {
-      if (dev->fbs[0].fb)
-         dev->dispatch_table.DestroyFramebuffer(dev->dispatch_handle, dev->fbs[0].fb, NULL);
-      memmove(&dev->fbs[0], &dev->fbs[1], (MALEOON_MAX_FBS - 1) * sizeof(dev->fbs[0]));
-      dev->n_fbs--;
+   if (dev->n_fbs == dev->cap_fbs) {
+      uint32_t new_cap = dev->cap_fbs ? dev->cap_fbs * 2 : 256;
+      struct maleoon_fb_entry *nf = realloc(dev->fbs, new_cap * sizeof(*nf));
+      if (nf) {
+         dev->fbs = nf;
+         dev->cap_fbs = new_cap;
+      }
    }
-   struct maleoon_fb_entry *e = &dev->fbs[dev->n_fbs++];
-   e->rp = rp;
-   e->n_att = n_att;
-   e->width = w;
-   e->height = h;
-   e->layers = layers;
-   e->fb = fb;
-   memcpy(e->views, views, n_att * sizeof(VkImageView));
+   if (dev->n_fbs < dev->cap_fbs) {
+      struct maleoon_fb_entry *e = &dev->fbs[dev->n_fbs++];
+      e->rp = rp;
+      e->n_att = n_att;
+      e->width = w;
+      e->height = h;
+      e->layers = layers;
+      e->fb = fb;
+      memcpy(e->views, views, n_att * sizeof(VkImageView));
+   }
    simple_mtx_unlock(&dev->state_mutex);
    return fb;
 }
@@ -195,13 +215,15 @@ bool
 maleoon_lookup_view(struct maleoon_device *dev, VkImageView view,
                     struct maleoon_view_meta *out)
 {
+   if (!view || !dev->view_map)
+      return false;
    simple_mtx_lock(&dev->state_mutex);
-   for (int i = 0; i < MALEOON_MAX_VIEWS; i++) {
-      if (dev->views[i].view == view) {
-         *out = dev->views[i];
-         simple_mtx_unlock(&dev->state_mutex);
-         return true;
-      }
+   struct maleoon_view_meta *vm =
+      _mesa_hash_table_u64_search(dev->view_map, (uint64_t)(uintptr_t)view);
+   if (vm) {
+      *out = *vm;
+      simple_mtx_unlock(&dev->state_mutex);
+      return true;
    }
    simple_mtx_unlock(&dev->state_mutex);
    return false;
@@ -243,7 +265,7 @@ maleoon_CmdBeginRendering(VkCommandBuffer commandBuffer,
       k.c_samp[i] = vm.samples;
       k.c_load[i] = a->loadOp;
       k.c_store[i] = a->storeOp;
-      k.c_lay[i] = a->imageLayout;
+      k.c_lay[i] = maleoon_sanitize_image_layout(a->imageLayout);
       views[n_att] = a->imageView;
       clears[n_att] = a->clearValue;
       if (vm.width > fb_w) fb_w = vm.width;
@@ -274,7 +296,7 @@ maleoon_CmdBeginRendering(VkCommandBuffer commandBuffer,
       k.d_store = (da && da->imageView) ? da->storeOp : VK_ATTACHMENT_STORE_OP_DONT_CARE;
       k.s_load = (sa && sa->imageView) ? sa->loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       k.s_store = (sa && sa->imageView) ? sa->storeOp : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      k.ds_lay = (da && da->imageView) ? da->imageLayout : sa->imageLayout;
+      k.ds_lay = maleoon_sanitize_image_layout((da && da->imageView) ? da->imageLayout : sa->imageLayout);
       views[n_att] = dv;
       clears[n_att].depthStencil.depth = (da && da->imageView) ? da->clearValue.depthStencil.depth : 1.0f;
       clears[n_att].depthStencil.stencil = (sa && sa->imageView) ? sa->clearValue.depthStencil.stencil : 0;
@@ -677,7 +699,9 @@ maleoon_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
             }
          }
       }
-      cis[i].flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+      cis[i].flags &= ~(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+                        VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |
+                        VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
       const VkBaseInStructure *pn = cis[i].pNext;
       while (pn && (pn->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO ||
                     pn->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO ||

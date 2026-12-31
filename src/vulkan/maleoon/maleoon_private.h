@@ -37,15 +37,19 @@
 extern "C" {
 #endif
 
-#define MALEOON_MAX_IMGS   2048
-#define MALEOON_MAX_VIEWS  2048
-#define MALEOON_MAX_RPS    256
-#define MALEOON_MAX_FBS    256
-#define MALEOON_MAX_TMPLS  128
+#define MALEOON_MAX_TMPLS  512
 #define MALEOON_AUX_RING_SIZE  (1u * 1024u * 1024u)
 #define MALEOON_AUX_SLOT_ALIGN 512u
 #define MALEOON_FAKE_QPOOL_TAG 0x4d414c5100000000ULL
-#define MALEOON_MAX_TBDR_DS    64
+#define MALEOON_MAX_TBDR_DS    512
+
+static inline VkImageLayout
+maleoon_sanitize_image_layout(VkImageLayout layout)
+{
+   if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
+      return VK_IMAGE_LAYOUT_GENERAL;
+   return layout;
+}
 
 bool maleoon_debug_enabled(void);
 
@@ -305,18 +309,20 @@ struct maleoon_device {
    struct hash_table_u64 *bc_img_map;
    struct hash_table_u64 *export_img_map;
    struct hash_table_u64 *cma_mem_map;
+   struct hash_table_u64 *img_map;
+   struct hash_table_u64 *view_map;
    uint64_t fake_qpool_seq;
 
    /* GPU Compute BC1–BC7 decoding state */
    struct maleoon_bc_state bc;
 
-   /* Dynamic rendering / image / template side tables */
-   struct maleoon_img_meta imgs[MALEOON_MAX_IMGS];
-   struct maleoon_view_meta views[MALEOON_MAX_VIEWS];
-   struct maleoon_rp_entry rps[MALEOON_MAX_RPS];
+   /* Dynamic rendering / render pass / framebuffer / template side tables */
+   struct maleoon_rp_entry *rps;
    uint32_t n_rps;
-   struct maleoon_fb_entry fbs[MALEOON_MAX_FBS];
+   uint32_t cap_rps;
+   struct maleoon_fb_entry *fbs;
    uint32_t n_fbs;
+   uint32_t cap_fbs;
    struct maleoon_tmpl_meta tmpls[MALEOON_MAX_TMPLS];
 };
 

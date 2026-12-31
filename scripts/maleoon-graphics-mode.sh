@@ -61,15 +61,20 @@ apply_pure_zink() {
         fi
     done
 
-    if ! grep -q "pure upstream Mesa Zink" "$F_ENV" 2>/dev/null; then
+    if ! grep -q "pure upstream Mesa Zink" "$F_ENV" 2>/dev/null || \
+       ! grep -q "^MESA_LOADER_DRIVER_OVERRIDE=zink$" "$F_ENV" 2>/dev/null; then
         cat > "$F_ENV" << 'EOF'
 # Kirin 9000C (Maleoon 910 / charlotte-dpu) pure upstream Mesa Zink session defaults.
 # Managed by maleoon-graphics-mode / switch_system_zink.sh.
 # - KWIN_DRM_USE_MODIFIERS=0: use linear scanout BOs on charlotte-dpu
 # - KWIN_DISABLE_VULKAN=1: use KWin's mature OpenGL/Zink compositor backend
+# - MESA_LOADER_DRIVER_OVERRIDE=zink: lets unprivileged Xwayland/X11 DRI3 GLX and
+#   renderD128 GBM clients bypass kmsro's CREATE_DUMB Permission denied while
+#   kwin_wayland (cap_sys_nice=ep) ignores it via secure_getenv() and stays on kmsro.
 # - XWAYLAND_NO_GLAMOR intentionally omitted: hardware Xwayland Glamor + DRI3 + GLX 4.0 enabled!
 KWIN_DRM_USE_MODIFIERS=0
 KWIN_DISABLE_VULKAN=1
+MESA_LOADER_DRIVER_OVERRIDE=zink
 EOF
         chmod 644 "$F_ENV"
         changed=1

@@ -45,6 +45,7 @@ const struct vk_device_extension_table maleoon_emulated_device_extensions = {
    .EXT_texel_buffer_alignment = true,
    .EXT_tooling_info = true,
    .KHR_shader_non_semantic_info = true,
+   .EXT_attachment_feedback_loop_layout = true,
 };
 
 /* Vendor extensions intentionally hidden (broken or unsupported under Zink/WSI) */
@@ -486,6 +487,12 @@ maleoon_fill_extra_features(const struct maleoon_physical_device *pdev,
          lr->dynamicRenderingLocalRead = VK_TRUE;
          break;
       }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT: {
+         VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT *fl =
+            (VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT *)n;
+         fl->attachmentFeedbackLoopLayout = VK_TRUE;
+         break;
+      }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
          VkPhysicalDeviceImageRobustnessFeatures *ir =
             (VkPhysicalDeviceImageRobustnessFeatures *)n;
@@ -729,6 +736,7 @@ maleoon_GetPhysicalDeviceImageFormatProperties(
    VkImageFormatProperties *pImageFormatProperties)
 {
    VK_FROM_HANDLE(maleoon_physical_device, pdev, physicalDevice);
+   usage &= ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
    if (maleoon_format_is_bc(format)) {
       if (tiling != VK_IMAGE_TILING_OPTIMAL)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -800,6 +808,7 @@ maleoon_GetPhysicalDeviceImageFormatProperties2(
 
    if (info.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       info.tiling = VK_IMAGE_TILING_LINEAR;
+   info.usage &= ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
 
    if (maleoon_format_is_bc(info.format)) {
       if (info.tiling != VK_IMAGE_TILING_OPTIMAL)

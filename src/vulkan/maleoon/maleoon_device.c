@@ -5,6 +5,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -18,6 +19,7 @@
 #include "maleoon_entrypoints.h"
 #include "maleoon_trampolines.h"
 #include "vk_common_entrypoints.h"
+#include "wsi_common_private.h"
 
 VkExternalMemoryHandleTypeFlags
 maleoon_translate_handle_types(VkExternalMemoryHandleTypeFlags ht)
@@ -54,7 +56,8 @@ is_emulated_device_feature_stype(VkStructureType st)
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES ||
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES ||
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES ||
-          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT;
 }
 
 static uint32_t
@@ -436,6 +439,8 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->bc_img_map = _mesa_hash_table_u64_create(NULL);
    dev->export_img_map = _mesa_hash_table_u64_create(NULL);
    dev->cma_mem_map = _mesa_hash_table_u64_create(NULL);
+   dev->img_map = _mesa_hash_table_u64_create(NULL);
+   dev->view_map = _mesa_hash_table_u64_create(NULL);
 
    maleoon_init_dummy_resources(dev);
 
@@ -520,8 +525,12 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    for (uint32_t i = 0; i < dev->n_fbs; i++)
       if (dev->fbs[i].fb) dev->dispatch_table.DestroyFramebuffer(vdev, dev->fbs[i].fb, NULL);
+   free(dev->fbs);
+   dev->fbs = NULL;
    for (uint32_t i = 0; i < dev->n_rps; i++)
       if (dev->rps[i].rp) dev->dispatch_table.DestroyRenderPass(vdev, dev->rps[i].rp, NULL);
+   free(dev->rps);
+   dev->rps = NULL;
    for (int i = 0; i < MALEOON_MAX_TMPLS; i++) {
       free(dev->tmpls[i].entries);
       dev->tmpls[i].entries = NULL;
@@ -588,6 +597,16 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
          free(cm);
       }
       _mesa_hash_table_u64_destroy(dev->cma_mem_map);
+   }
+   if (dev->img_map) {
+      hash_table_u64_foreach(dev->img_map, e)
+         free(e.data);
+      _mesa_hash_table_u64_destroy(dev->img_map);
+   }
+   if (dev->view_map) {
+      hash_table_u64_foreach(dev->view_map, e)
+         free(e.data);
+      _mesa_hash_table_u64_destroy(dev->view_map);
    }
 
    if (dev->dummy_dmabuf_fd >= 0) {
@@ -973,17 +992,59 @@ maleoon_AcquireNextImage2KHR(VkDevice _device,
    if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) &&
        (pAcquireInfo->semaphore != VK_NULL_HANDLE || pAcquireInfo->fence != VK_NULL_HANDLE) &&
        dev->graphics_queue) {
-      VkSubmitInfo si = {
-         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-         .signalSemaphoreCount = pAcquireInfo->semaphore ? 1 : 0,
-         .pSignalSemaphores = pAcquireInfo->semaphore ? &pAcquireInfo->semaphore : NULL,
-      };
-      simple_mtx_lock(&dev->graphics_queue->submit_mutex);
-      VkResult sr = dev->dispatch_table.QueueSubmit(
-         dev->graphics_queue->dispatch_handle, 1, &si, pAcquireInfo->fence);
-      simple_mtx_unlock(&dev->graphics_queue->submit_mutex);
-      if (sr != VK_SUCCESS)
-         return sr;
+      /* Extract any implicit kernel/compositor read/write fence attached to the
+       * swapchain image's DMA-BUF and import it into the acquire semaphore on
+       * libhvgr.so so the GPU waits in hardware until the compositor finishes
+       * reading the buffer before we overwrite it. */
+      bool sem_handled = false;
+      VK_FROM_HANDLE(wsi_swapchain, swapchain, pAcquireInfo->swapchain);
+      struct wsi_image *image =
+         (swapchain && swapchain->get_wsi_image)
+            ? swapchain->get_wsi_image(swapchain, *pImageIndex)
+            : NULL;
+      if (image && image->dma_buf_fd >= 0) {
+         struct dma_buf_export_sync_file esf = {
+            .flags = DMA_BUF_SYNC_RW,
+            .fd = -1,
+         };
+         if (ioctl(image->dma_buf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &esf) == 0 && esf.fd >= 0) {
+            if (pAcquireInfo->fence != VK_NULL_HANDLE) {
+               struct pollfd pfd = { .fd = esf.fd, .events = POLLIN };
+               poll(&pfd, 1, 2000);
+            }
+            if (pAcquireInfo->semaphore != VK_NULL_HANDLE &&
+                dev->dispatch_table.ImportSemaphoreFdKHR) {
+               VkImportSemaphoreFdInfoKHR ifi = {
+                  .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+                  .semaphore = pAcquireInfo->semaphore,
+                  .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                  .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                  .fd = esf.fd,
+               };
+               if (dev->dispatch_table.ImportSemaphoreFdKHR(dev->dispatch_handle, &ifi) == VK_SUCCESS) {
+                  sem_handled = true;
+                  esf.fd = -1; /* consumed by ImportSemaphoreFdKHR */
+               }
+            }
+            if (esf.fd >= 0)
+               close(esf.fd);
+         }
+      }
+
+      VkSemaphore sig_sem = sem_handled ? VK_NULL_HANDLE : pAcquireInfo->semaphore;
+      if (sig_sem != VK_NULL_HANDLE || pAcquireInfo->fence != VK_NULL_HANDLE) {
+         VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .signalSemaphoreCount = sig_sem ? 1 : 0,
+            .pSignalSemaphores = sig_sem ? &sig_sem : NULL,
+         };
+         simple_mtx_lock(&dev->graphics_queue->submit_mutex);
+         VkResult sr = dev->dispatch_table.QueueSubmit(
+            dev->graphics_queue->dispatch_handle, 1, &si, pAcquireInfo->fence);
+         simple_mtx_unlock(&dev->graphics_queue->submit_mutex);
+         if (sr != VK_SUCCESS)
+            return sr;
+      }
    }
    return r;
 }
@@ -1107,11 +1168,26 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
             explicit_pitch0 = exp_m->pPlaneLayouts[0].rowPitch;
          }
          need_rewrite = true;
+      } else if (n->sType == VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR) {
+         const VkImageUsageFlags2CreateInfoKHR *u2 =
+            (const VkImageUsageFlags2CreateInfoKHR *)n;
+         ci.usage |= (VkImageUsageFlags)u2->usage;
+         need_rewrite = true;
       } else if (n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT ||
                  n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR ||
                  (is_bc && n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)) {
          need_rewrite = true;
       }
+   }
+
+   /* Strip emulated VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT before vendor CreateImage */
+   if (ci.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) {
+      ci.usage &= ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+      need_rewrite = true;
+   }
+   if (ci.initialLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+      ci.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+      need_rewrite = true;
    }
 
    /* Ensure color attachment images can be read as TBDR input attachments
@@ -1137,7 +1213,8 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       for (const VkBaseInStructure *n = (const VkBaseInStructure *)pCreateInfo->pNext; n; n = n->pNext) {
          if (n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT ||
              n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT ||
-             n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR)
+             n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR ||
+             n->sType == VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR)
             continue;
          if (is_bc && n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
             continue;
@@ -1194,14 +1271,15 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
 
    if (r == VK_SUCCESS && pImage && *pImage) {
       simple_mtx_lock(&dev->state_mutex);
-      for (int i = 0; i < MALEOON_MAX_IMGS; i++) {
-         if (!dev->imgs[i].img) {
-            dev->imgs[i].img = *pImage;
-            dev->imgs[i].format = pCreateInfo->format;
-            dev->imgs[i].samples = pCreateInfo->samples ? pCreateInfo->samples : VK_SAMPLE_COUNT_1_BIT;
-            dev->imgs[i].width = pCreateInfo->extent.width;
-            dev->imgs[i].height = pCreateInfo->extent.height;
-            break;
+      if (dev->img_map) {
+         struct maleoon_img_meta *im = calloc(1, sizeof(*im));
+         if (im) {
+            im->img = *pImage;
+            im->format = pCreateInfo->format;
+            im->samples = pCreateInfo->samples ? pCreateInfo->samples : VK_SAMPLE_COUNT_1_BIT;
+            im->width = pCreateInfo->extent.width;
+            im->height = pCreateInfo->extent.height;
+            _mesa_hash_table_u64_insert(dev->img_map, (uint64_t)(uintptr_t)*pImage, im);
          }
       }
       if (is_bc && dev->bc_img_map) {
@@ -1256,10 +1334,12 @@ maleoon_DestroyImage(VkDevice _device, VkImage image,
    if (image) {
       maleoon_bc_image_destroy(dev, image);
       simple_mtx_lock(&dev->state_mutex);
-      for (int i = 0; i < MALEOON_MAX_IMGS; i++) {
-         if (dev->imgs[i].img == image) {
-            dev->imgs[i].img = VK_NULL_HANDLE;
-            break;
+      if (dev->img_map) {
+         struct maleoon_img_meta *im =
+            _mesa_hash_table_u64_search(dev->img_map, (uint64_t)(uintptr_t)image);
+         if (im) {
+            _mesa_hash_table_u64_remove(dev->img_map, (uint64_t)(uintptr_t)image);
+            free(im);
          }
       }
       if (dev->export_img_map) {
@@ -1300,10 +1380,20 @@ maleoon_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateIn
          if (!app_usage) app_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
          ivu.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
          ivu.pNext = ivci.pNext;
-         ivu.usage = app_usage;
+         ivu.usage = app_usage & ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
          ivci.pNext = &ivu;
       }
       use_ci = &ivci;
+   } else {
+      const VkImageViewUsageCreateInfo *orig_ivu =
+         vk_find_struct_const(ivci.pNext, IMAGE_VIEW_USAGE_CREATE_INFO);
+      if (orig_ivu && (orig_ivu->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)) {
+         ivu = *orig_ivu;
+         ivu.usage &= ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+         ivu.pNext = NULL;
+         ivci.pNext = &ivu;
+         use_ci = &ivci;
+      }
    }
 
    VkResult r = dev->dispatch_table.CreateImageView(dev->dispatch_handle, use_ci, NULL, pView);
@@ -1311,25 +1401,27 @@ maleoon_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateIn
       simple_mtx_lock(&dev->state_mutex);
       VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
       uint32_t w = 1, h = 1;
-      for (int i = 0; i < MALEOON_MAX_IMGS; i++) {
-         if (dev->imgs[i].img == pCreateInfo->image) {
-            samples = dev->imgs[i].samples;
-            w = dev->imgs[i].width >> pCreateInfo->subresourceRange.baseMipLevel;
-            h = dev->imgs[i].height >> pCreateInfo->subresourceRange.baseMipLevel;
+      if (dev->img_map) {
+         struct maleoon_img_meta *im =
+            _mesa_hash_table_u64_search(dev->img_map, (uint64_t)(uintptr_t)pCreateInfo->image);
+         if (im) {
+            samples = im->samples;
+            w = im->width >> pCreateInfo->subresourceRange.baseMipLevel;
+            h = im->height >> pCreateInfo->subresourceRange.baseMipLevel;
             if (!w) w = 1;
             if (!h) h = 1;
-            break;
          }
       }
-      for (int i = 0; i < MALEOON_MAX_VIEWS; i++) {
-         if (!dev->views[i].view) {
-            dev->views[i].view = *pView;
-            dev->views[i].img = pCreateInfo->image;
-            dev->views[i].format = pCreateInfo->format;
-            dev->views[i].samples = samples;
-            dev->views[i].width = w;
-            dev->views[i].height = h;
-            break;
+      if (dev->view_map) {
+         struct maleoon_view_meta *vm = calloc(1, sizeof(*vm));
+         if (vm) {
+            vm->view = *pView;
+            vm->img = pCreateInfo->image;
+            vm->format = pCreateInfo->format;
+            vm->samples = samples;
+            vm->width = w;
+            vm->height = h;
+            _mesa_hash_table_u64_insert(dev->view_map, (uint64_t)(uintptr_t)*pView, vm);
          }
       }
       simple_mtx_unlock(&dev->state_mutex);
@@ -1344,10 +1436,12 @@ maleoon_DestroyImageView(VkDevice _device, VkImageView imageView,
    VK_FROM_HANDLE(maleoon_device, dev, _device);
    if (imageView) {
       simple_mtx_lock(&dev->state_mutex);
-      for (int i = 0; i < MALEOON_MAX_VIEWS; i++) {
-         if (dev->views[i].view == imageView) {
-            dev->views[i].view = VK_NULL_HANDLE;
-            break;
+      if (dev->view_map) {
+         struct maleoon_view_meta *vm =
+            _mesa_hash_table_u64_search(dev->view_map, (uint64_t)(uintptr_t)imageView);
+         if (vm) {
+            _mesa_hash_table_u64_remove(dev->view_map, (uint64_t)(uintptr_t)imageView);
+            free(vm);
          }
       }
       for (int i = 0; i < MALEOON_MAX_TBDR_DS; i++) {
@@ -2162,6 +2256,7 @@ maleoon_UpdateDescriptorSets(VkDevice _device,
                   dt == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) && w->pImageInfo) {
          for (uint32_t j = 0; j < w->descriptorCount; j++) {
             if (w->pImageInfo[j].imageView == VK_NULL_HANDLE ||
+                w->pImageInfo[j].imageLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
                 (dt == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
                  w->pImageInfo[j].sampler == VK_NULL_HANDLE)) {
                has_null = true; break;
@@ -2207,6 +2302,7 @@ maleoon_UpdateDescriptorSets(VkDevice _device,
          VkDescriptorImageInfo *ii = calloc(cnt, sizeof(*ii));
          memcpy(ii, nw[i].pImageInfo, cnt * sizeof(*ii));
          for (uint32_t j = 0; j < cnt; j++) {
+            ii[j].imageLayout = maleoon_sanitize_image_layout(ii[j].imageLayout);
             if (ii[j].imageView == VK_NULL_HANDLE) {
                ii[j].imageView = dev->dummy_img_view;
                ii[j].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2354,6 +2450,7 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
                     dt == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
                     dt == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
             VkDescriptorImageInfo *ii = (VkDescriptorImageInfo *)p;
+            ii->imageLayout = maleoon_sanitize_image_layout(ii->imageLayout);
             if (ii->imageView == VK_NULL_HANDLE) {
                ii->imageView = dev->dummy_img_view;
                ii->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2374,6 +2471,163 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
    dev->dispatch_table.UpdateDescriptorSetWithTemplate(
       dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, copy);
    free(copy);
+}
+
+/* ---------------- Feedback-loop image layout sanitization on barriers & image ops ---------------- */
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdPipelineBarrier(VkCommandBuffer commandBuffer,
+                           VkPipelineStageFlags srcStageMask,
+                           VkPipelineStageFlags dstStageMask,
+                           VkDependencyFlags dependencyFlags,
+                           uint32_t memoryBarrierCount,
+                           const VkMemoryBarrier *pMemoryBarriers,
+                           uint32_t bufferMemoryBarrierCount,
+                           const VkBufferMemoryBarrier *pBufferMemoryBarriers,
+                           uint32_t imageMemoryBarrierCount,
+                           const VkImageMemoryBarrier *pImageMemoryBarriers)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   bool need = false;
+   for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
+      if (pImageMemoryBarriers[i].oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+          pImageMemoryBarriers[i].newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+         need = true;
+         break;
+      }
+   }
+   if (!need) {
+      cb->device->dispatch_table.CmdPipelineBarrier(
+         cb->dispatch_handle, srcStageMask, dstStageMask, dependencyFlags,
+         memoryBarrierCount, pMemoryBarriers,
+         bufferMemoryBarrierCount, pBufferMemoryBarriers,
+         imageMemoryBarrierCount, pImageMemoryBarriers);
+      return;
+   }
+   VkImageMemoryBarrier stack_imb[16];
+   VkImageMemoryBarrier *imb =
+      imageMemoryBarrierCount <= 16 ? stack_imb : calloc(imageMemoryBarrierCount, sizeof(*imb));
+   memcpy(imb, pImageMemoryBarriers, imageMemoryBarrierCount * sizeof(*imb));
+   for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
+      imb[i].oldLayout = maleoon_sanitize_image_layout(imb[i].oldLayout);
+      imb[i].newLayout = maleoon_sanitize_image_layout(imb[i].newLayout);
+   }
+   cb->device->dispatch_table.CmdPipelineBarrier(
+      cb->dispatch_handle, srcStageMask, dstStageMask, dependencyFlags,
+      memoryBarrierCount, pMemoryBarriers,
+      bufferMemoryBarrierCount, pBufferMemoryBarriers,
+      imageMemoryBarrierCount, imb);
+   if (imb != stack_imb) free(imb);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                            const VkDependencyInfo *pDependencyInfo)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   bool need = false;
+   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+      if (pDependencyInfo->pImageMemoryBarriers[i].oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+          pDependencyInfo->pImageMemoryBarriers[i].newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+         need = true;
+         break;
+      }
+   }
+   if (!need) {
+      cb->device->dispatch_table.CmdPipelineBarrier2(cb->dispatch_handle, pDependencyInfo);
+      return;
+   }
+   uint32_t cnt = pDependencyInfo->imageMemoryBarrierCount;
+   VkImageMemoryBarrier2 stack_imb[16];
+   VkImageMemoryBarrier2 *imb = cnt <= 16 ? stack_imb : calloc(cnt, sizeof(*imb));
+   memcpy(imb, pDependencyInfo->pImageMemoryBarriers, cnt * sizeof(*imb));
+   for (uint32_t i = 0; i < cnt; i++) {
+      imb[i].oldLayout = maleoon_sanitize_image_layout(imb[i].oldLayout);
+      imb[i].newLayout = maleoon_sanitize_image_layout(imb[i].newLayout);
+   }
+   VkDependencyInfo dep = *pDependencyInfo;
+   dep.pImageMemoryBarriers = imb;
+   cb->device->dispatch_table.CmdPipelineBarrier2(cb->dispatch_handle, &dep);
+   if (imb != stack_imb) free(imb);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdCopyImage(VkCommandBuffer commandBuffer,
+                     VkImage srcImage, VkImageLayout srcImageLayout,
+                     VkImage dstImage, VkImageLayout dstImageLayout,
+                     uint32_t regionCount, const VkImageCopy *pRegions)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->device->dispatch_table.CmdCopyImage(
+      cb->dispatch_handle,
+      srcImage, maleoon_sanitize_image_layout(srcImageLayout),
+      dstImage, maleoon_sanitize_image_layout(dstImageLayout),
+      regionCount, pRegions);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdBlitImage(VkCommandBuffer commandBuffer,
+                     VkImage srcImage, VkImageLayout srcImageLayout,
+                     VkImage dstImage, VkImageLayout dstImageLayout,
+                     uint32_t regionCount, const VkImageBlit *pRegions,
+                     VkFilter filter)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->device->dispatch_table.CmdBlitImage(
+      cb->dispatch_handle,
+      srcImage, maleoon_sanitize_image_layout(srcImageLayout),
+      dstImage, maleoon_sanitize_image_layout(dstImageLayout),
+      regionCount, pRegions, filter);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdResolveImage(VkCommandBuffer commandBuffer,
+                        VkImage srcImage, VkImageLayout srcImageLayout,
+                        VkImage dstImage, VkImageLayout dstImageLayout,
+                        uint32_t regionCount, const VkImageResolve *pRegions)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->device->dispatch_table.CmdResolveImage(
+      cb->dispatch_handle,
+      srcImage, maleoon_sanitize_image_layout(srcImageLayout),
+      dstImage, maleoon_sanitize_image_layout(dstImageLayout),
+      regionCount, pRegions);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdCopyImageToBuffer(VkCommandBuffer commandBuffer,
+                             VkImage srcImage, VkImageLayout srcImageLayout,
+                             VkBuffer dstBuffer, uint32_t regionCount,
+                             const VkBufferImageCopy *pRegions)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->device->dispatch_table.CmdCopyImageToBuffer(
+      cb->dispatch_handle,
+      srcImage, maleoon_sanitize_image_layout(srcImageLayout),
+      dstBuffer, regionCount, pRegions);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdClearColorImage(VkCommandBuffer commandBuffer,
+                           VkImage image, VkImageLayout imageLayout,
+                           const VkClearColorValue *pColor,
+                           uint32_t rangeCount, const VkImageSubresourceRange *pRanges)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->device->dispatch_table.CmdClearColorImage(
+      cb->dispatch_handle, image, maleoon_sanitize_image_layout(imageLayout),
+      pColor, rangeCount, pRanges);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
+                                  VkImage image, VkImageLayout imageLayout,
+                                  const VkClearDepthStencilValue *pDepthStencil,
+                                  uint32_t rangeCount, const VkImageSubresourceRange *pRanges)
+{
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   cb->device->dispatch_table.CmdClearDepthStencilImage(
+      cb->dispatch_handle, image, maleoon_sanitize_image_layout(imageLayout),
+      pDepthStencil, rangeCount, pRanges);
 }
 
 /* ---------------- VK_KHR_copy_commands2 & VK_KHR_maintenance4 ---------------- */
@@ -2413,8 +2667,8 @@ maleoon_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pIn
       };
    }
    cb->device->dispatch_table.CmdCopyImage(cb->dispatch_handle,
-                                           pInfo->srcImage, pInfo->srcImageLayout,
-                                           pInfo->dstImage, pInfo->dstImageLayout, n, r);
+                                           pInfo->srcImage, maleoon_sanitize_image_layout(pInfo->srcImageLayout),
+                                           pInfo->dstImage, maleoon_sanitize_image_layout(pInfo->dstImageLayout), n, r);
    if (r != stack_r) free(r);
 }
 
@@ -2434,8 +2688,8 @@ maleoon_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pIn
       };
    }
    cb->device->dispatch_table.CmdBlitImage(cb->dispatch_handle,
-                                           pInfo->srcImage, pInfo->srcImageLayout,
-                                           pInfo->dstImage, pInfo->dstImageLayout,
+                                           pInfo->srcImage, maleoon_sanitize_image_layout(pInfo->srcImageLayout),
+                                           pInfo->dstImage, maleoon_sanitize_image_layout(pInfo->dstImageLayout),
                                            n, r, pInfo->filter);
    if (r != stack_r) free(r);
 }
@@ -2457,8 +2711,8 @@ maleoon_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo
       };
    }
    cb->device->dispatch_table.CmdResolveImage(cb->dispatch_handle,
-                                              pInfo->srcImage, pInfo->srcImageLayout,
-                                              pInfo->dstImage, pInfo->dstImageLayout, n, r);
+                                              pInfo->srcImage, maleoon_sanitize_image_layout(pInfo->srcImageLayout),
+                                              pInfo->dstImage, maleoon_sanitize_image_layout(pInfo->dstImageLayout), n, r);
    if (r != stack_r) free(r);
 }
 
@@ -2471,6 +2725,7 @@ maleoon_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
                              const VkBufferImageCopy *pRegions)
 {
    VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   dstImageLayout = maleoon_sanitize_image_layout(dstImageLayout);
    if (maleoon_bc_cmd_copy_buffer_to_image(cb, srcBuffer, dstImage, dstImageLayout,
                                            regionCount, pRegions))
       return;
@@ -2518,7 +2773,7 @@ maleoon_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageTo
       };
    }
    cb->device->dispatch_table.CmdCopyImageToBuffer(cb->dispatch_handle,
-                                                   pInfo->srcImage, pInfo->srcImageLayout,
+                                                   pInfo->srcImage, maleoon_sanitize_image_layout(pInfo->srcImageLayout),
                                                    pInfo->dstBuffer, n, r);
    if (r != stack_r) free(r);
 }
