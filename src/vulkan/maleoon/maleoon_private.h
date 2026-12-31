@@ -318,6 +318,7 @@ struct maleoon_cma_mem {
    int dmabuf_fd;
    VkDeviceSize size;
    void *mapped_ptr;
+   bool is_imported;
 };
 
 struct maleoon_device {
@@ -386,6 +387,11 @@ struct maleoon_device {
    uint32_t special_pipe_count;
    uint32_t bc_img_count;
    uint32_t cma_mem_count;
+   uint32_t imported_mem_count;
+
+   /* Reusable hardware sync_file semaphores for compositor DMA-BUF implicit-sync bridge */
+   VkSemaphore sync_export_sem;
+   VkSemaphore sync_wait_sem;
 
    /* GPU Compute BC1–BC7 decoding state */
    struct maleoon_bc_state bc;

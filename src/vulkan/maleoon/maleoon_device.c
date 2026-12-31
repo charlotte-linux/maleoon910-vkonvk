@@ -834,6 +834,8 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    dev->deferred_dsls = NULL;
    dev->n_deferred_dsls = dev->cap_deferred_dsls = 0;
 
+   if (dev->sync_export_sem) dev->dispatch_table.DestroySemaphore(vdev, dev->sync_export_sem, NULL);
+   if (dev->sync_wait_sem) dev->dispatch_table.DestroySemaphore(vdev, dev->sync_wait_sem, NULL);
    if (dev->dummy_dmabuf_fd >= 0) {
       close(dev->dummy_dmabuf_fd);
       dev->dummy_dmabuf_fd = -1;
@@ -1151,14 +1153,120 @@ maleoon_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       free(vendor_cbs);
 }
 
+static bool
+maleoon_ensure_sync_sems(struct maleoon_device *dev)
+{
+   if (dev->sync_export_sem && dev->sync_wait_sem)
+      return true;
+   if (!dev->dispatch_table.GetSemaphoreFdKHR || !dev->dispatch_table.ImportSemaphoreFdKHR)
+      return false;
+
+   simple_mtx_lock(&dev->state_mutex);
+   if (!dev->sync_export_sem) {
+      VkExportSemaphoreCreateInfo esci = {
+         .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+         .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+      };
+      VkSemaphoreCreateInfo sci = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+         .pNext = &esci,
+      };
+      dev->dispatch_table.CreateSemaphore(dev->dispatch_handle, &sci, NULL, &dev->sync_export_sem);
+   }
+   if (!dev->sync_wait_sem) {
+      VkSemaphoreCreateInfo sci = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      };
+      dev->dispatch_table.CreateSemaphore(dev->dispatch_handle, &sci, NULL, &dev->sync_wait_sem);
+   }
+   bool ok = (dev->sync_export_sem != VK_NULL_HANDLE && dev->sync_wait_sem != VK_NULL_HANDLE);
+   simple_mtx_unlock(&dev->state_mutex);
+   return ok;
+}
+
+/* Collect any unsignaled DMA_BUF_SYNC_WRITE fences from live imported client
+ * DMA-BUFs and merge them into a single sync_file FD via SYNC_IOC_MERGE. */
+static int
+maleoon_collect_imported_write_sync_fd(struct maleoon_device *dev)
+{
+   int merged = -1;
+   simple_mtx_lock(&dev->state_mutex);
+   if (dev->cma_mem_map) {
+      hash_table_u64_foreach(dev->cma_mem_map, e) {
+         struct maleoon_cma_mem *cm = e.data;
+         if (!cm || !cm->is_imported || cm->dmabuf_fd < 0)
+            continue;
+         struct dma_buf_export_sync_file esf = {
+            .flags = DMA_BUF_SYNC_WRITE,
+            .fd = -1,
+         };
+         if (ioctl(cm->dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &esf) != 0 || esf.fd < 0)
+            continue;
+         struct sync_file_info sfi = {0};
+         if (ioctl(esf.fd, SYNC_IOC_FILE_INFO, &sfi) != 0 || sfi.status != 0) {
+            /* Already signaled (status == 1) or invalid — no GPU wait needed */
+            close(esf.fd);
+            continue;
+         }
+         if (merged < 0) {
+            merged = esf.fd;
+         } else {
+            struct sync_merge_data smd = {0};
+            snprintf(smd.name, sizeof(smd.name), "maleoon-wr");
+            smd.fd2 = esf.fd;
+            if (ioctl(merged, SYNC_IOC_MERGE, &smd) == 0 && smd.fence >= 0) {
+               close(merged);
+               close(esf.fd);
+               merged = smd.fence;
+            } else {
+               close(esf.fd);
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&dev->state_mutex);
+   return merged;
+}
+
+/* Attach a hardware hvgr_timeline READ sync_file onto all live imported client
+ * DMA-BUFs so clients' AcquireNextImage2KHR waits in hardware before reusing
+ * a buffer still being sampled by the compositor. */
+static void
+maleoon_attach_imported_read_sync_fd(struct maleoon_device *dev, int sync_fd)
+{
+   if (sync_fd < 0)
+      return;
+   struct sync_file_info sfi = {0};
+   if (ioctl(sync_fd, SYNC_IOC_FILE_INFO, &sfi) != 0) {
+      close(sync_fd);
+      return;
+   }
+   simple_mtx_lock(&dev->state_mutex);
+   if (dev->cma_mem_map) {
+      hash_table_u64_foreach(dev->cma_mem_map, e) {
+         struct maleoon_cma_mem *cm = e.data;
+         if (!cm || !cm->is_imported || cm->dmabuf_fd < 0)
+            continue;
+         struct dma_buf_import_sync_file isf = {
+            .flags = DMA_BUF_SYNC_READ,
+            .fd = sync_fd,
+         };
+         ioctl(cm->dmabuf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &isf);
+      }
+   }
+   simple_mtx_unlock(&dev->state_mutex);
+   close(sync_fd);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 maleoon_QueueSubmit(VkQueue _queue, uint32_t submitCount,
                     const VkSubmitInfo *pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(maleoon_queue, q, _queue);
+   struct maleoon_device *dev = q->device;
    if (submitCount == 0) {
       simple_mtx_lock(&q->submit_mutex);
-      VkResult r = q->device->dispatch_table.QueueSubmit(q->dispatch_handle, 0, NULL, fence);
+      VkResult r = dev->dispatch_table.QueueSubmit(q->dispatch_handle, 0, NULL, fence);
       simple_mtx_unlock(&q->submit_mutex);
       return r;
    }
@@ -1186,10 +1294,116 @@ maleoon_QueueSubmit(VkQueue _queue, uint32_t submitCount,
       }
    }
 
+   bool do_dmabuf_sync =
+      total_cbs > 0 &&
+      __atomic_load_n(&dev->imported_mem_count, __ATOMIC_ACQUIRE) > 0 &&
+      maleoon_ensure_sync_sems(dev);
+
+   VkSemaphore stack_wsems[16], stack_ssems[16];
+   VkPipelineStageFlags stack_wstages[16];
+   uint64_t stack_wvals[16], stack_svals[16];
+   VkSemaphore *wsems = NULL, *ssems = NULL;
+   VkPipelineStageFlags *wstages = NULL;
+   uint64_t *wvals = NULL, *svals = NULL;
+   VkTimelineSemaphoreSubmitInfo ts_wait_copy = {0}, ts_sig_copy = {0};
+
    simple_mtx_lock(&q->submit_mutex);
-   VkResult r = q->device->dispatch_table.QueueSubmit(q->dispatch_handle,
-                                                      submitCount, subs, fence);
+   bool signaled_export = false;
+   if (do_dmabuf_sync) {
+      int wait_fd = maleoon_collect_imported_write_sync_fd(dev);
+      if (wait_fd >= 0) {
+         VkImportSemaphoreFdInfoKHR ifi = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+            .semaphore = dev->sync_wait_sem,
+            .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+            .fd = wait_fd,
+         };
+         if (dev->dispatch_table.ImportSemaphoreFdKHR(dev->dispatch_handle, &ifi) == VK_SUCCESS) {
+            uint32_t wc = subs[0].waitSemaphoreCount;
+            wsems = (wc + 1 <= 16) ? stack_wsems : calloc(wc + 1, sizeof(*wsems));
+            wstages = (wc + 1 <= 16) ? stack_wstages : calloc(wc + 1, sizeof(*wstages));
+            if (wc && subs[0].pWaitSemaphores)
+               memcpy(wsems, subs[0].pWaitSemaphores, wc * sizeof(*wsems));
+            if (wc && subs[0].pWaitDstStageMask)
+               memcpy(wstages, subs[0].pWaitDstStageMask, wc * sizeof(*wstages));
+            wsems[wc] = dev->sync_wait_sem;
+            wstages[wc] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            subs[0].waitSemaphoreCount = wc + 1;
+            subs[0].pWaitSemaphores = wsems;
+            subs[0].pWaitDstStageMask = wstages;
+
+            const VkTimelineSemaphoreSubmitInfo *orig_ts =
+               vk_find_struct_const(subs[0].pNext, TIMELINE_SEMAPHORE_SUBMIT_INFO);
+            if (orig_ts && orig_ts->waitSemaphoreValueCount > 0) {
+               ts_wait_copy = *orig_ts;
+               wvals = (wc + 1 <= 16) ? stack_wvals : calloc(wc + 1, sizeof(*wvals));
+               memset(wvals, 0, (wc + 1) * sizeof(*wvals));
+               uint32_t copy_n = orig_ts->waitSemaphoreValueCount < wc ? orig_ts->waitSemaphoreValueCount : wc;
+               if (copy_n && orig_ts->pWaitSemaphoreValues)
+                  memcpy(wvals, orig_ts->pWaitSemaphoreValues, copy_n * sizeof(*wvals));
+               ts_wait_copy.waitSemaphoreValueCount = wc + 1;
+               ts_wait_copy.pWaitSemaphoreValues = wvals;
+               ts_wait_copy.pNext = NULL;
+               subs[0].pNext = &ts_wait_copy;
+            }
+         } else {
+            close(wait_fd);
+         }
+      }
+
+      uint32_t last = submitCount - 1;
+      uint32_t sc = subs[last].signalSemaphoreCount;
+      ssems = (sc + 1 <= 16) ? stack_ssems : calloc(sc + 1, sizeof(*ssems));
+      if (sc && subs[last].pSignalSemaphores)
+         memcpy(ssems, subs[last].pSignalSemaphores, sc * sizeof(*ssems));
+      ssems[sc] = dev->sync_export_sem;
+      subs[last].signalSemaphoreCount = sc + 1;
+      subs[last].pSignalSemaphores = ssems;
+
+      const VkTimelineSemaphoreSubmitInfo *orig_ts =
+         vk_find_struct_const(subs[last].pNext, TIMELINE_SEMAPHORE_SUBMIT_INFO);
+      if (orig_ts && orig_ts->signalSemaphoreValueCount > 0) {
+         VkTimelineSemaphoreSubmitInfo *dst_ts =
+            (last == 0 && subs[0].pNext == &ts_wait_copy) ? &ts_wait_copy : &ts_sig_copy;
+         if (dst_ts == &ts_sig_copy) {
+            ts_sig_copy = *orig_ts;
+            ts_sig_copy.pNext = NULL;
+            subs[last].pNext = &ts_sig_copy;
+         }
+         svals = (sc + 1 <= 16) ? stack_svals : calloc(sc + 1, sizeof(*svals));
+         memset(svals, 0, (sc + 1) * sizeof(*svals));
+         uint32_t copy_n = orig_ts->signalSemaphoreValueCount < sc ? orig_ts->signalSemaphoreValueCount : sc;
+         if (copy_n && orig_ts->pSignalSemaphoreValues)
+            memcpy(svals, orig_ts->pSignalSemaphoreValues, copy_n * sizeof(*svals));
+         dst_ts->signalSemaphoreValueCount = sc + 1;
+         dst_ts->pSignalSemaphoreValues = svals;
+      }
+      signaled_export = true;
+   }
+
+   VkResult r = dev->dispatch_table.QueueSubmit(q->dispatch_handle,
+                                                submitCount, subs, fence);
+   int read_sync_fd = -1;
+   if (r == VK_SUCCESS && signaled_export) {
+      VkSemaphoreGetFdInfoKHR sgfi = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+         .semaphore = dev->sync_export_sem,
+         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+      };
+      if (dev->dispatch_table.GetSemaphoreFdKHR(dev->dispatch_handle, &sgfi, &read_sync_fd) != VK_SUCCESS)
+         read_sync_fd = -1;
+   }
    simple_mtx_unlock(&q->submit_mutex);
+
+   if (read_sync_fd >= 0)
+      maleoon_attach_imported_read_sync_fd(dev, read_sync_fd);
+
+   if (wvals && wvals != stack_wvals) free(wvals);
+   if (svals && svals != stack_svals) free(svals);
+   if (wsems && wsems != stack_wsems) free(wsems);
+   if (wstages && wstages != stack_wstages) free(wstages);
+   if (ssems && ssems != stack_ssems) free(ssems);
    if (cbs && cbs != stack_cbs)
       free(cbs);
    if (subs != stack_subs)
@@ -1202,7 +1416,8 @@ maleoon_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
                      const VkSubmitInfo2 *pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(maleoon_queue, q, _queue);
-   PFN_vkQueueSubmit2 fn = q->device->dispatch_table.QueueSubmit2;
+   struct maleoon_device *dev = q->device;
+   PFN_vkQueueSubmit2 fn = dev->dispatch_table.QueueSubmit2;
    if (!fn)
       return VK_ERROR_EXTENSION_NOT_PRESENT;
    if (submitCount == 0) {
@@ -1236,9 +1451,76 @@ maleoon_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
       }
    }
 
+   bool do_dmabuf_sync =
+      total_cbs > 0 &&
+      __atomic_load_n(&dev->imported_mem_count, __ATOMIC_ACQUIRE) > 0 &&
+      maleoon_ensure_sync_sems(dev);
+
+   VkSemaphoreSubmitInfo stack_winfos[16], stack_sinfos[16];
+   VkSemaphoreSubmitInfo *winfos = NULL, *sinfos = NULL;
+
    simple_mtx_lock(&q->submit_mutex);
+   bool signaled_export = false;
+   if (do_dmabuf_sync) {
+      int wait_fd = maleoon_collect_imported_write_sync_fd(dev);
+      if (wait_fd >= 0) {
+         VkImportSemaphoreFdInfoKHR ifi = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+            .semaphore = dev->sync_wait_sem,
+            .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+            .fd = wait_fd,
+         };
+         if (dev->dispatch_table.ImportSemaphoreFdKHR(dev->dispatch_handle, &ifi) == VK_SUCCESS) {
+            uint32_t wc = subs[0].waitSemaphoreInfoCount;
+            winfos = (wc + 1 <= 16) ? stack_winfos : calloc(wc + 1, sizeof(*winfos));
+            if (wc && subs[0].pWaitSemaphoreInfos)
+               memcpy(winfos, subs[0].pWaitSemaphoreInfos, wc * sizeof(*winfos));
+            winfos[wc] = (VkSemaphoreSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+               .semaphore = dev->sync_wait_sem,
+               .stageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            };
+            subs[0].waitSemaphoreInfoCount = wc + 1;
+            subs[0].pWaitSemaphoreInfos = winfos;
+         } else {
+            close(wait_fd);
+         }
+      }
+
+      uint32_t last = submitCount - 1;
+      uint32_t sc = subs[last].signalSemaphoreInfoCount;
+      sinfos = (sc + 1 <= 16) ? stack_sinfos : calloc(sc + 1, sizeof(*sinfos));
+      if (sc && subs[last].pSignalSemaphoreInfos)
+         memcpy(sinfos, subs[last].pSignalSemaphoreInfos, sc * sizeof(*sinfos));
+      sinfos[sc] = (VkSemaphoreSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+         .semaphore = dev->sync_export_sem,
+         .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      };
+      subs[last].signalSemaphoreInfoCount = sc + 1;
+      subs[last].pSignalSemaphoreInfos = sinfos;
+      signaled_export = true;
+   }
+
    VkResult r = fn(q->dispatch_handle, submitCount, subs, fence);
+   int read_sync_fd = -1;
+   if (r == VK_SUCCESS && signaled_export) {
+      VkSemaphoreGetFdInfoKHR sgfi = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+         .semaphore = dev->sync_export_sem,
+         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+      };
+      if (dev->dispatch_table.GetSemaphoreFdKHR(dev->dispatch_handle, &sgfi, &read_sync_fd) != VK_SUCCESS)
+         read_sync_fd = -1;
+   }
    simple_mtx_unlock(&q->submit_mutex);
+
+   if (read_sync_fd >= 0)
+      maleoon_attach_imported_read_sync_fd(dev, read_sync_fd);
+
+   if (winfos && winfos != stack_winfos) free(winfos);
+   if (sinfos && sinfos != stack_sinfos) free(sinfos);
    if (cbis && cbis != stack_cbis)
       free(cbis);
    if (subs != stack_subs)
@@ -2143,9 +2425,12 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
          if (cm) {
             cm->dmabuf_fd = saved_import_fd;
             cm->size = map_sz;
+            cm->is_imported = true;
             simple_mtx_lock(&dev->state_mutex);
-            if (!_mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory))
+            if (!_mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory)) {
                __atomic_add_fetch(&dev->cma_mem_count, 1, __ATOMIC_RELEASE);
+               __atomic_add_fetch(&dev->imported_mem_count, 1, __ATOMIC_RELEASE);
+            }
             _mesa_hash_table_u64_insert(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory, cm);
             simple_mtx_unlock(&dev->state_mutex);
             MLOG("Tracked imported dmabuf fd=%d (saved=%d size=%llu) mem=%p",
@@ -2173,6 +2458,8 @@ maleoon_FreeMemory(VkDevice _device, VkDeviceMemory memory,
       if (cm) {
          _mesa_hash_table_u64_remove(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
          __atomic_sub_fetch(&dev->cma_mem_count, 1, __ATOMIC_RELEASE);
+         if (cm->is_imported)
+            __atomic_sub_fetch(&dev->imported_mem_count, 1, __ATOMIC_RELEASE);
          simple_mtx_unlock(&dev->state_mutex);
          if (cm->mapped_ptr)
             munmap(cm->mapped_ptr, (size_t)cm->size);
