@@ -23,6 +23,12 @@ BACKUP_DIR="/var/lib/maleoon910-vkonvk-backup"
 F_VK="/etc/vulkan/icd.d/maleoon_vulkan.json"
 F_EGL="/usr/share/glvnd/egl_vendor.d/10_maleoon910.json"
 F_GBM="/usr/lib64/gbm/hisi-dpu_gbm.so"
+for _g in /usr/lib64/gbm/hisi-dpu_gbm.so /usr/lib/aarch64-linux-gnu/gbm/hisi-dpu_gbm.so /usr/lib/gbm/hisi-dpu_gbm.so; do
+    if [[ -f "$_g" ]]; then
+        F_GBM="$_g"
+        break
+    fi
+done
 F_ENV="/etc/environment.d/90-kwin-hisi-drm.conf"
 F_DRIRC="/usr/share/drirc.d/90-maleoon910-zink.conf"
 F_OUR_ICD="/usr/share/vulkan/icd.d/maleoon910_vkonvk_icd.json"
@@ -57,7 +63,7 @@ show_status() {
     printf "  Compat GBM backend   : %s\n" "$([ -f "$F_GBM" ] && echo ACTIVE || echo masked)"
     printf "  Auto-rollback armed  : %s\n" "$wd_armed"
     if [ ! -f "$F_VK" ] && [ ! -f "$F_EGL" ] && [ ! -f "$F_GBM" ] && [ -f "$F_OUR_ICD" ]; then
-        echo "  Active Mode          : PURE MESA ZINK (maleoon910-vkonvk, Vulkan 1.3)"
+        echo "  Active Mode          : PURE MESA ZINK (maleoon910-vkonvk, Vulkan 1.4)"
     else
         echo "  Active Mode          : LEGACY COMPAT LAYER (maleoon910-wayland-compat)"
     fi
@@ -78,7 +84,15 @@ disarm_watchdog() {
 
 do_enable() {
     if [[ ! -f "$F_OUR_ICD" ]]; then
-        "$REPO_DIR/scripts/install_system.sh"
+        if [[ -x "$REPO_DIR/scripts/install_system.sh" ]]; then
+            "$REPO_DIR/scripts/install_system.sh"
+        else
+            echo "ERROR: $F_OUR_ICD not found. Install maleoon910-vkonvk first." >&2
+            exit 1
+        fi
+    fi
+    if command -v maleoon-vkonvk-sync-vendor >/dev/null 2>&1; then
+        maleoon-vkonvk-sync-vendor || true
     fi
 
     install -d -m 755 "$BACKUP_DIR"

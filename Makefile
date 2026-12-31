@@ -22,14 +22,15 @@ TESTS   := $(BIN)/probe_hidden_exts \
            $(BIN)/test_vk_bc \
            $(BIN)/test_vk14_features
 
-.PHONY: all work phase0 icd test test-quick test-icd test-icd-full clean distclean
+.PHONY: all work phase0 icd dist-libs packages test test-quick test-icd test-icd-full clean distclean
 
 all: icd
 
 $(WORK)/libhvgr.so $(WORK)/maleoon_phase0_icd.json $(WORK)/VkLayer_maleoon_zink.json: scripts/setup_phase0_work.py
 	python3 scripts/setup_phase0_work.py
 
-$(WORK)/libmaleoon_cmpbe_shim_v200.so.15: phase0/cmpbe_shim.c phase0/cmpbe_options.h phase0/cmpbe_shim.map | $(WORK)/libhvgr.so
+$(WORK)/libmaleoon_cmpbe_shim_v200.so.15: phase0/cmpbe_shim.c phase0/cmpbe_options.h phase0/cmpbe_shim.map
+	mkdir -p $(WORK)
 	$(CC) $(CFLAGS) $(SHLIB) -Wl,-soname,libmaleoon_cmpbe_shim_v200.so.15 \
 		-Wl,--version-script=phase0/cmpbe_shim.map \
 		phase0/cmpbe_shim.c -o $@ -ldl
@@ -77,23 +78,36 @@ work: $(WORK)/libhvgr.so $(WORK)/maleoon_phase0_icd.json $(WORK)/VkLayer_maleoon
 
 phase0: work $(TESTS)
 
-# Phase 1+: Mesa 26.3.2 maleoon-vkonvk single-file ICD (zero LLVM, zero Gallium)
-icd: work
+# Clean-room ICD + cmpbe shim build (requires ZERO proprietary vendor files; used by CI/packaging)
+MESA_BUILDTYPE ?= debugoptimized
+MESA_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
+
+dist-libs: $(WORK)/libmaleoon_cmpbe_shim_v200.so.15
 	python3 scripts/setup_mesa_tree.py
 	@if [ ! -f "$(MBUILD)/build.ninja" ]; then \
+		LD_ARGS=""; \
+		if command -v mold >/dev/null 2>&1; then \
+			LD_ARGS="-Dc_link_args=-fuse-ld=mold -Dcpp_link_args=-fuse-ld=mold"; \
+		fi; \
 		meson setup "$(MBUILD)" "$(MESA)" \
 			-Dplatforms=wayland,x11 \
 			-Dgallium-drivers= \
 			-Dvulkan-drivers=maleoon \
 			-Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
-			-Dllvm=disabled -Dvideo-codecs= \
-			-Dbuildtype=debugoptimized \
-			-Dc_link_args=-fuse-ld=mold -Dcpp_link_args=-fuse-ld=mold; \
+			-Dllvm=disabled -Dspirv-tools=disabled -Dvideo-codecs= \
+			-Dbuildtype=$(MESA_BUILDTYPE) \
+			$$LD_ARGS; \
 	fi
-	ninja -C "$(MBUILD)" -j4 src/vulkan/maleoon/libvulkan_maleoon910.so
+	ninja -C "$(MBUILD)" -j$(MESA_JOBS) src/vulkan/maleoon/libvulkan_maleoon910.so
 	cp -f "$(MBUILD)/src/vulkan/maleoon/libvulkan_maleoon910.so" "$(WORK)/libvulkan_maleoon910.so"
 	python3 -c 'import json, os; p=os.path.abspath("$(WORK)"); json.dump({"file_format_version":"1.0.0","ICD":{"library_path":p+"/libvulkan_maleoon910.so","api_version":"1.4.304"}}, open(p+"/maleoon_vkonvk_icd.json","w"), indent=4)'
-	@echo "Built $(WORK)/libvulkan_maleoon910.so and $(WORK)/maleoon_vkonvk_icd.json"
+	@echo "Built $(WORK)/libvulkan_maleoon910.so and $(WORK)/libmaleoon_cmpbe_shim_v200.so.15"
+
+# Local development ICD build (also prepares work/libhvgr.so for ./scripts/run_zink.sh & test-icd)
+icd: work dist-libs
+
+packages: dist-libs
+	./packaging/build-packages.sh
 
 test-quick: phase0
 	@echo "=== [1/5] Varying repro (OPT=1 FS Pass 8) ==="

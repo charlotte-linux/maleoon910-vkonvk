@@ -2,6 +2,9 @@
 build/
 work/
 dist/
+*.rpm
+*.deb
+*.pkg.tar.zst
 *.o
 *.so
 *.so.*

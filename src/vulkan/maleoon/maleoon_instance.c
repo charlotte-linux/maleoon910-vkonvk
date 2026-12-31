@@ -69,7 +69,16 @@ resolve_vendor_hvgr_path(char *buf, size_t bufsz)
          return buf;
    }
 
-   return "/usr/lib64/maleoon910/libhvgr.so";
+   static const char *const fallback_paths[] = {
+      "/usr/lib64/maleoon910/libhvgr.so",
+      "/usr/lib/aarch64-linux-gnu/maleoon910/libhvgr.so",
+      "/usr/lib/maleoon910/libhvgr.so",
+   };
+   for (size_t i = 0; i < ARRAY_SIZE(fallback_paths); i++) {
+      if (access(fallback_paths[i], R_OK) == 0)
+         return fallback_paths[i];
+   }
+   return fallback_paths[0];
 }
 
 bool

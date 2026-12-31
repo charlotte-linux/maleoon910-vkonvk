@@ -1,0 +1,159 @@
+name: Build Packages (RPM / DEB / Arch)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      pkg_version:
+        description: 'Package version (defaults to spec Version, e.g. 0.4.0)'
+        required: false
+        default: ''
+        type: string
+      pkg_release:
+        description: 'Package release number (e.g. 1)'
+        required: false
+        default: '1'
+        type: string
+      create_release:
+        description: 'Also publish a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-packages:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout maleoon910-vkonvk
+        uses: actions/checkout@v4
+
+      - name: Determine package version and release
+        id: meta
+        run: |
+          VER="${{ inputs.pkg_version }}"
+          REL="${{ inputs.pkg_release || '1' }}"
+          if [[ -z "$VER" ]]; then
+            if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9]+))?$ ]]; then
+              VER="${BASH_REMATCH[1]}"
+              if [[ -n "${BASH_REMATCH[3]}" ]]; then
+                REL="${BASH_REMATCH[3]}"
+              fi
+            else
+              VER="$(sed -n 's/.*_pkg_version:\([^}]*\)}.*/\1/p' packaging/maleoon910-vkonvk.spec | head -n1)"
+              VER="${VER:-0.4.0}"
+            fi
+          fi
+          MESA_TAG="mesa-26.3.2"
+          echo "pkg_version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "pkg_release=${REL}" >> "$GITHUB_OUTPUT"
+          echo "mesa_tag=${MESA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Version=${VER} Release=${REL} Mesa=${MESA_TAG}"
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git ninja-build pkg-config bison flex \
+            python3 python3-pip python3-mako python3-yaml python3-packaging \
+            glslang-tools libdrm-dev libexpat1-dev zlib1g-dev libzstd-dev \
+            libwayland-dev wayland-protocols libwayland-egl-backend-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri3-dev \
+            libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev \
+            libxcb-xfixes0-dev libxcb-randr0-dev libxshmfence-dev \
+            x11proto-dev rpm dpkg-dev zstd binutils
+          # Mesa 26.3 requires Meson >= 1.4 (Ubuntu 24.04 apt ships 1.3.2)
+          python3 -m pip install --break-system-packages --upgrade "meson>=1.5,<2"
+          meson --version
+          glslangValidator --version || true
+
+      - name: Cache upstream Mesa source tree
+        uses: actions/cache@v4
+        with:
+          path: work/mesa
+          key: mesa-src-${{ steps.meta.outputs.mesa_tag }}
+
+      - name: Build single-file Vulkan 1.4 ICD and cmpbe shim (clean-room)
+        run: |
+          make dist-libs MESA_BUILDTYPE=release
+          echo "=== Dynamic dependencies of libvulkan_maleoon910.so ==="
+          readelf -d work/libvulkan_maleoon910.so | grep -E "NEEDED|SONAME"
+          if readelf -d work/libvulkan_maleoon910.so | grep -qiE "SPIRV-Tools|hvgr|bisheng"; then
+            echo "ERROR: Unexpected non-portable or vendor dependency!" >&2
+            exit 1
+          fi
+          echo "=== Dynamic dependencies of libmaleoon_cmpbe_shim_v200.so.15 ==="
+          readelf -d work/libmaleoon_cmpbe_shim_v200.so.15 | grep -E "NEEDED|SONAME"
+
+      - name: Build RPM, DEB, and Arch Linux ARM packages
+        run: |
+          PKG_VERSION="${{ steps.meta.outputs.pkg_version }}" \
+          PKG_RELEASE="${{ steps.meta.outputs.pkg_release }}" \
+          DIST_DIR="${PWD}/dist" \
+          ./packaging/build-packages.sh
+
+      - name: Verify generated packages
+        run: |
+          set -euo pipefail
+          echo "=== SHA256SUMS ==="
+          cat dist/SHA256SUMS.txt
+          echo "=== Verify RPM ==="
+          rpm -qip dist/maleoon910-vkonvk-*.aarch64.rpm
+          rpm -qlp dist/maleoon910-vkonvk-*.aarch64.rpm
+          echo "=== Verify DEB ==="
+          dpkg-deb -I dist/maleoon910-vkonvk_*_arm64.deb
+          dpkg-deb -c dist/maleoon910-vkonvk_*_arm64.deb
+          echo "=== Verify Arch (.pkg.tar.zst) ==="
+          tar --zstd -tf dist/maleoon910-vkonvk-*-aarch64.pkg.tar.zst
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: maleoon910-vkonvk-${{ steps.meta.outputs.pkg_version }}-${{ steps.meta.outputs.pkg_release }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Prepare release notes
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        run: |
+          set -euo pipefail
+          TAG_NOTES=""
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            git fetch --force --no-tags --depth=1 origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" || true
+            TAG_NOTES="$(git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}")"
+          fi
+          {
+            printf '%s\n' "Open-source single-file **Vulkan 1.4.304 on Vulkan 1.2** Mesa ICD wrapper (\`maleoon910-vkonvk ${VER:-${{ steps.meta.outputs.pkg_version }}}\`) for Huawei HiSilicon **Maleoon 910** (Kirin 9000C / \`hvgr_v200\`), unlocking pure upstream **Mesa Zink** (OpenGL 4.0 Core/Compat + OpenGL ES 3.2) and native **Vulkan 1.4**."
+            if [[ -n "${TAG_NOTES}" ]]; then
+              printf '\n### Changelog\n%s\n' "${TAG_NOTES}"
+            fi
+            printf '\n'
+            printf '%s\n' \
+              "### Packages (Zero Proprietary Binaries)" \
+              "- **Fedora / RHEL (RPM)**: \`maleoon910-vkonvk-${{ steps.meta.outputs.pkg_version }}-${{ steps.meta.outputs.pkg_release }}.aarch64.rpm\`" \
+              "- **Debian / Ubuntu (DEB)**: \`maleoon910-vkonvk_${{ steps.meta.outputs.pkg_version }}-${{ steps.meta.outputs.pkg_release }}_arm64.deb\`" \
+              "- **Arch Linux ARM**: \`maleoon910-vkonvk-${{ steps.meta.outputs.pkg_version }}-${{ steps.meta.outputs.pkg_release }}-aarch64.pkg.tar.zst\`" \
+              "" \
+              "### Quick Start" \
+              "1. Ensure [linux-kirin9000c-lts](https://github.com/charlotte-linux/linux-kirin9000c-lts) + [kirin9000c-hvgr-dkms](https://github.com/charlotte-linux/kirin9000c-hvgr-dkms) and vendor firmware/libraries ([maleoon910-firmware-extractor](https://github.com/charlotte-linux/maleoon910-firmware-extractor)) are installed." \
+              "2. Install the package for your distro (\`dnf install\`, \`apt install\`, or \`pacman -U\`)." \
+              "3. Test per-app with \`maleoon-zink vulkaninfo --summary\` and \`maleoon-zink eglinfo -p wayland -B\`, or switch the entire desktop to pure Mesa Zink with \`sudo maleoon-zink-switch enable\` (rollback anytime with \`sudo maleoon-zink-switch restore\`)."
+          } > release_body.md
+          cat release_body.md
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-{1}', steps.meta.outputs.pkg_version, steps.meta.outputs.pkg_release) }}
+          name: "maleoon910-vkonvk ${{ steps.meta.outputs.pkg_version }}-${{ steps.meta.outputs.pkg_release }}"
+          body_path: release_body.md
+          files: |
+            dist/*.rpm
+            dist/*.deb
+            dist/*.pkg.tar.zst
+            dist/SHA256SUMS.txt

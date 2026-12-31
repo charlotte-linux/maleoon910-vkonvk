@@ -22,7 +22,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     echo "[maleoon-vkonvk] Uninstalling from $LIB_DIR, $ICD_DIR, $BIN_DIR ..."
     rm -rf "$LIB_DIR"
     rm -f "$ICD_DIR/maleoon910_vkonvk_icd.json"
-    rm -f "$BIN_DIR/maleoon-zink"
+    rm -f "$BIN_DIR/maleoon-zink" "$BIN_DIR/maleoon-vkonvk-sync-vendor" "$BIN_DIR/maleoon-zink-switch"
     rm -f "$LDCONF_FILE"
     [[ -z "${DESTDIR:-}" ]] && ldconfig
     echo "[maleoon-vkonvk] Uninstalled cleanly (/usr/lib64/maleoon910 untouched)."
@@ -47,31 +47,11 @@ mv -f "$LIB_DIR/.libvulkan_maleoon910_vkonvk.so.tmp.$$" "$LIB_DIR/libvulkan_male
 install -m 755 "$WORK_DIR/libmaleoon_cmpbe_shim_v200.so.15" "$LIB_DIR/.libmaleoon_cmpbe_shim_v200.so.15.tmp.$$"
 mv -f "$LIB_DIR/.libmaleoon_cmpbe_shim_v200.so.15.tmp.$$" "$LIB_DIR/libmaleoon_cmpbe_shim_v200.so.15"
 
+install -m 755 "$REPO_DIR/scripts/sync_vendor_libhvgr.sh" "$BIN_DIR/maleoon-vkonvk-sync-vendor"
+install -m 755 "$REPO_DIR/scripts/switch_system_zink.sh" "$BIN_DIR/maleoon-zink-switch"
+
 # Create host-local DT_NEEDED-redirected copy of libhvgr.so atomically (never overwrite in-place!)
-python3 - "$VENDOR_DIR/libhvgr.so" "$LIB_DIR/libhvgr.so" << 'PYEOF'
-import os, sys
-src, dst = sys.argv[1], sys.argv[2]
-old = b"libbishenggpucompiler_v200.so.15\x00"
-new = b"libmaleoon_cmpbe_shim_v200.so.15\x00"
-assert len(old) == len(new) == 33
-with open(src, "rb") as f:
-    raw = f.read()
-if old not in raw:
-    sys.exit(f"ERROR: {old!r} not found in {src}")
-patched = raw.replace(old, new)
-if os.path.exists(dst):
-    try:
-        with open(dst, "rb") as f:
-            if f.read() == patched:
-                sys.exit(0)
-    except OSError:
-        pass
-tmp = f"{dst}.tmp.{os.getpid()}"
-with open(tmp, "wb") as f:
-    f.write(patched)
-os.chmod(tmp, 0o755)
-os.replace(tmp, dst)
-PYEOF
+MALEOON_VENDOR_HVGR="$VENDOR_DIR/libhvgr.so" "$BIN_DIR/maleoon-vkonvk-sync-vendor" "$LIB_DIR"
 
 # Remove legacy ld.so.conf.d entry and ldconfig-created SONAME symlink so
 # /usr/lib64/maleoon910-vkonvk/libhvgr.so never shadows /usr/lib64/maleoon910/libhvgr.so.

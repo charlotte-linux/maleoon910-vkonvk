@@ -102,12 +102,27 @@ static void ensure_init(void) {
 	g_overrides = getenv("CMPBE_SHIM_OVERRIDES");
 
 	const char *real_path = getenv("CMPBE_REAL_SO");
-	if (!real_path || !real_path[0])
-		real_path = REAL_COMPILER_PATH;
-
-	g_real_lib = dlopen(real_path, RTLD_NOW | RTLD_LOCAL);
+	if (real_path && real_path[0]) {
+		g_real_lib = dlopen(real_path, RTLD_NOW | RTLD_LOCAL);
+	} else {
+		static const char *const candidates[] = {
+			"/usr/lib64/maleoon910/libbishenggpucompiler_v200.so.15",
+			"/usr/lib/aarch64-linux-gnu/maleoon910/libbishenggpucompiler_v200.so.15",
+			"/usr/lib/maleoon910/libbishenggpucompiler_v200.so.15",
+			"libbishenggpucompiler_v200.so.15",
+		};
+		for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+			real_path = candidates[i];
+			if (real_path[0] == '/' && access(real_path, R_OK) != 0)
+				continue;
+			g_real_lib = dlopen(real_path, RTLD_NOW | RTLD_LOCAL);
+			if (g_real_lib)
+				break;
+		}
+	}
 	if (!g_real_lib) {
-		fprintf(stderr, "[cmpbe_shim] FATAL: dlopen(%s) failed: %s\n", real_path, dlerror());
+		fprintf(stderr, "[cmpbe_shim] FATAL: dlopen(%s) failed: %s\n",
+			real_path ? real_path : REAL_COMPILER_PATH, dlerror());
 		abort();
 	}
 
