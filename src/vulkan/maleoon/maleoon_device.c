@@ -3,10 +3,16 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <dirent.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <linux/dma-buf.h>
 #include <linux/sync_file.h>
+#include "drm-uapi/drm.h"
+#include "drm-uapi/drm_mode.h"
 
 #include "maleoon_private.h"
 #include "maleoon_entrypoints.h"
@@ -427,6 +433,8 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->pipe_map = _mesa_hash_table_u64_create(NULL);
    dev->qpool_map = _mesa_hash_table_u64_create(NULL);
    dev->bc_img_map = _mesa_hash_table_u64_create(NULL);
+   dev->export_img_map = _mesa_hash_table_u64_create(NULL);
+   dev->cma_mem_map = _mesa_hash_table_u64_create(NULL);
 
    maleoon_init_dummy_resources(dev);
 
@@ -562,6 +570,22 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
          free(qm);
       }
       _mesa_hash_table_u64_destroy(dev->qpool_map);
+   }
+   if (dev->export_img_map) {
+      hash_table_u64_foreach(dev->export_img_map, e)
+         free(e.data);
+      _mesa_hash_table_u64_destroy(dev->export_img_map);
+   }
+   if (dev->cma_mem_map) {
+      hash_table_u64_foreach(dev->cma_mem_map, e) {
+         struct maleoon_cma_mem *cm = e.data;
+         if (cm->mapped_ptr)
+            munmap(cm->mapped_ptr, (size_t)cm->size);
+         if (cm->dmabuf_fd >= 0)
+            close(cm->dmabuf_fd);
+         free(cm);
+      }
+      _mesa_hash_table_u64_destroy(dev->cma_mem_map);
    }
 
    if (dev->dummy_dmabuf_fd >= 0) {
@@ -948,6 +972,64 @@ maleoon_AcquireNextImage2KHR(VkDevice _device,
 }
 
 /* ---------------- DMA-BUF / Modifier / WSI Image & Memory ---------------- */
+static bool
+maleoon_format_is_cma_scanout_32bpp(VkFormat fmt)
+{
+   switch (fmt) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Reuse the calling KMS compositor's already-open /dev/dri/card0 fd (e.g.
+ * passed by systemd-logind TakeDevice into kwin_wayland). Never calls open()
+ * on /dev/dri/card0, so:
+ *  - Wayland clients (which only open renderD128) never consume CMA pool;
+ *  - DRM_MASTER is never touched;
+ *  - works even under unprivileged greeter UIDs (plasmalogin) without card0 ACL.
+ */
+static int
+maleoon_find_process_card0_fd(void)
+{
+   struct stat card_st;
+   if (stat("/dev/dri/card0", &card_st) != 0 || !S_ISCHR(card_st.st_mode))
+      return -1;
+
+   DIR *dir = opendir("/proc/self/fd");
+   if (!dir)
+      return -1;
+
+   int self_dir_fd = dirfd(dir);
+   int found = -1;
+   struct dirent *ent;
+   while ((ent = readdir(dir)) != NULL) {
+      if (ent->d_name[0] < '0' || ent->d_name[0] > '9')
+         continue;
+      char *end = NULL;
+      long fd = strtol(ent->d_name, &end, 10);
+      if (!end || *end != '\0' || fd < 0 || fd == self_dir_fd)
+         continue;
+      struct stat st;
+      if (fstat((int)fd, &st) == 0 && S_ISCHR(st.st_mode) &&
+          st.st_rdev == card_st.st_rdev) {
+         int fl = fcntl((int)fd, F_GETFL);
+         if (fl >= 0 && (fl & O_ACCMODE) == O_RDWR) {
+            found = (int)fd;
+            break;
+         }
+      }
+   }
+   closedir(dir);
+   return found;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator, VkImage *pImage)
@@ -959,6 +1041,8 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    VkFormat bc_fl_fmts[2] = { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM };
    bool is_bc = maleoon_format_is_bc(ci.format);
    bool need_rewrite = (ci.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) || is_bc;
+   bool has_ext_dmabuf = false;
+   bool wsi_scanout = false;
 
    if (is_bc) {
       ci.format = maleoon_bc_backing_format(ci.format);
@@ -972,12 +1056,22 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    }
 
    for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci.pNext; n; n = n->pNext) {
-      if (n->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO ||
-          n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT ||
-          n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT ||
-          n->sType == VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA ||
-          n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR ||
-          (is_bc && n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)) {
+      if (n->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+         const VkExternalMemoryImageCreateInfo *ext =
+            (const VkExternalMemoryImageCreateInfo *)n;
+         if (ext->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+            has_ext_dmabuf = true;
+         need_rewrite = true;
+      } else if (n->sType == VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA) {
+         const struct wsi_image_create_info *wsi_ci =
+            (const struct wsi_image_create_info *)n;
+         if (wsi_ci->scanout)
+            wsi_scanout = true;
+         need_rewrite = true;
+      } else if (n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT ||
+                 n->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT ||
+                 n->sType == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR ||
+                 (is_bc && n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)) {
          need_rewrite = true;
       }
    }
@@ -1070,6 +1164,24 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
             _mesa_hash_table_u64_insert(dev->bc_img_map, (uint64_t)(uintptr_t)*pImage, meta);
          }
       }
+      if (!is_bc && has_ext_dmabuf && dev->export_img_map &&
+          pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+          pCreateInfo->extent.width > 0 && pCreateInfo->extent.height > 0 &&
+          pCreateInfo->extent.depth == 1 &&
+          pCreateInfo->mipLevels <= 1 && pCreateInfo->arrayLayers <= 1 &&
+          pCreateInfo->samples <= VK_SAMPLE_COUNT_1_BIT &&
+          (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+           pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+           wsi_scanout) &&
+          maleoon_format_is_cma_scanout_32bpp(pCreateInfo->format)) {
+         struct maleoon_export_img_meta *em = calloc(1, sizeof(*em));
+         if (em) {
+            em->format = pCreateInfo->format;
+            em->width = pCreateInfo->extent.width;
+            em->height = pCreateInfo->extent.height;
+            _mesa_hash_table_u64_insert(dev->export_img_map, (uint64_t)(uintptr_t)*pImage, em);
+         }
+      }
       simple_mtx_unlock(&dev->state_mutex);
    }
    return r;
@@ -1087,6 +1199,14 @@ maleoon_DestroyImage(VkDevice _device, VkImage image,
          if (dev->imgs[i].img == image) {
             dev->imgs[i].img = VK_NULL_HANDLE;
             break;
+         }
+      }
+      if (dev->export_img_map) {
+         struct maleoon_export_img_meta *em =
+            _mesa_hash_table_u64_search(dev->export_img_map, (uint64_t)(uintptr_t)image);
+         if (em) {
+            _mesa_hash_table_u64_remove(dev->export_img_map, (uint64_t)(uintptr_t)image);
+            free(em);
          }
       }
       simple_mtx_unlock(&dev->state_mutex);
@@ -1324,29 +1444,190 @@ maleoon_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
    return dev->dispatch_table.BindBufferMemory2(dev->dispatch_handle, bindInfoCount, pBindInfos);
 }
 
+static VkResult
+maleoon_try_alloc_cma_scanout(struct maleoon_device *dev,
+                              const VkMemoryAllocateInfo *pAllocateInfo,
+                              VkImage img,
+                              const struct maleoon_export_img_meta *em,
+                              VkDeviceMemory *pMemory)
+{
+   int card_fd = maleoon_find_process_card0_fd();
+   if (card_fd < 0)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   VkImageSubresource sub = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .mipLevel = 0,
+      .arrayLayer = 0,
+   };
+   VkSubresourceLayout lay = {0};
+   dev->dispatch_table.GetImageSubresourceLayout(dev->dispatch_handle, img, &sub, &lay);
+
+   VkMemoryRequirements req = {0};
+   dev->dispatch_table.GetImageMemoryRequirements(dev->dispatch_handle, img, &req);
+
+   VkDeviceSize alloc_sz = MAX2(pAllocateInfo->allocationSize, req.size);
+   if (lay.offset != 0 || lay.rowPitch < 4 || (lay.rowPitch % 4) != 0 || alloc_sz == 0)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   struct drm_mode_create_dumb dumb = {0};
+   dumb.width = (uint32_t)(lay.rowPitch / 4);
+   dumb.height = (uint32_t)((alloc_sz + lay.rowPitch - 1) / lay.rowPitch);
+   dumb.bpp = 32;
+   if (ioctl(card_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) != 0)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   if (dumb.pitch != lay.rowPitch || dumb.size < alloc_sz) {
+      struct drm_mode_destroy_dumb dd = { .handle = dumb.handle };
+      ioctl(card_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+
+   struct drm_prime_handle ph = {
+      .handle = dumb.handle,
+      .flags = DRM_RDWR | DRM_CLOEXEC,
+      .fd = -1,
+   };
+   int prime_r = ioctl(card_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph);
+   struct drm_mode_destroy_dumb dd = { .handle = dumb.handle };
+   ioctl(card_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+   if (prime_r != 0 || ph.fd < 0)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   int cma_fd = ph.fd;
+   int imp_fd = fcntl(cma_fd, F_DUPFD_CLOEXEC, 0);
+   if (imp_fd < 0) {
+      close(cma_fd);
+      return VK_ERROR_TOO_MANY_OBJECTS;
+   }
+
+   VkMemoryDedicatedAllocateInfo ded = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .pNext = NULL,
+      .image = img,
+      .buffer = VK_NULL_HANDLE,
+   };
+   VkImportMemoryFdInfoKHR imp = {
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+      .pNext = &ded,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+      .fd = imp_fd,
+   };
+   VkMemoryAllocateInfo imp_ai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &imp,
+      .allocationSize = dumb.size,
+      .memoryTypeIndex = pAllocateInfo->memoryTypeIndex,
+   };
+
+   VkResult r = dev->dispatch_table.AllocateMemory(dev->dispatch_handle, &imp_ai, NULL, pMemory);
+   if (r != VK_SUCCESS) {
+      close(imp_fd);
+      close(cma_fd);
+      return r;
+   }
+
+   struct maleoon_cma_mem *cm = calloc(1, sizeof(*cm));
+   if (!cm) {
+      dev->dispatch_table.FreeMemory(dev->dispatch_handle, *pMemory, NULL);
+      *pMemory = VK_NULL_HANDLE;
+      close(cma_fd);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   cm->dmabuf_fd = cma_fd;
+   cm->size = dumb.size;
+
+   simple_mtx_lock(&dev->state_mutex);
+   _mesa_hash_table_u64_insert(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory, cm);
+   simple_mtx_unlock(&dev->state_mutex);
+
+   MLOG("CMA scanout alloc: %ux%u fmt=%d pitch=%u size=%llu dmabuf=%d mem=%p (via card0 fd=%d)",
+        em->width, em->height, em->format, dumb.pitch, (unsigned long long)dumb.size,
+        cma_fd, (void *)*pMemory, card_fd);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_GetImageMemoryRequirements2(VkDevice _device,
+                                    const VkImageMemoryRequirementsInfo2 *pInfo,
+                                    VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   dev->dispatch_table.GetImageMemoryRequirements2(dev->dispatch_handle, pInfo, pMemoryRequirements);
+
+   if (pInfo && pInfo->image && dev->export_img_map && pMemoryRequirements) {
+      simple_mtx_lock(&dev->state_mutex);
+      bool is_export = _mesa_hash_table_u64_search(dev->export_img_map,
+                                                   (uint64_t)(uintptr_t)pInfo->image) != NULL;
+      simple_mtx_unlock(&dev->state_mutex);
+      if (is_export) {
+         VkMemoryDedicatedRequirements *ded =
+            vk_find_struct(pMemoryRequirements->pNext, MEMORY_DEDICATED_REQUIREMENTS);
+         if (ded) {
+            ded->prefersDedicatedAllocation = VK_TRUE;
+            ded->requiresDedicatedAllocation = VK_TRUE;
+         }
+      }
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
                        const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
    bool need = false;
+   bool export_dmabuf = false;
+   bool has_import_fd = false;
+   VkImage dedicated_img = VK_NULL_HANDLE;
 
    for (const VkBaseInStructure *n = (const VkBaseInStructure *)pAllocateInfo->pNext; n; n = n->pNext) {
       if (n->sType == VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA) {
          need = true;
       } else if (n->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) {
          if (((const VkExportMemoryAllocateInfo *)n)->handleTypes &
-             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
             need = true;
+            export_dmabuf = true;
+         }
       } else if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) {
+         has_import_fd = true;
          if (((const VkImportMemoryFdInfoKHR *)n)->handleType ==
              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
             need = true;
+      } else if (n->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+         dedicated_img = ((const VkMemoryDedicatedAllocateInfo *)n)->image;
       } else if (n->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
          /* Strip VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT to stay off hvgr_mem_4gva.c's
           * mmap_lock <-> mem_lock deadlock; libhvgr.so returns valid BDAs on standard memory. */
          if (((const VkMemoryAllocateFlagsInfo *)n)->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
             need = true;
+      }
+   }
+
+   /* On Kirin 9000C (charlotte-dpu without SMMU), primary KMS scanout requires
+    * physically contiguous single-segment CMA GEM objects. When a KMS compositor
+    * allocates a dedicated exportable linear 2D scanout image, back it with a
+    * contiguous CMA dumb buffer from the compositor's own card0 fd and import it
+    * into Maleoon 910 for zero-copy hardware scanout. */
+   if (export_dmabuf && !has_import_fd && dedicated_img != VK_NULL_HANDLE &&
+       dev->export_img_map && dev->cma_mem_map) {
+      struct maleoon_export_img_meta em_copy = {0};
+      bool is_cand = false;
+      simple_mtx_lock(&dev->state_mutex);
+      struct maleoon_export_img_meta *em =
+         _mesa_hash_table_u64_search(dev->export_img_map, (uint64_t)(uintptr_t)dedicated_img);
+      if (em) {
+         em_copy = *em;
+         is_cand = true;
+      }
+      simple_mtx_unlock(&dev->state_mutex);
+
+      if (is_cand) {
+         VkResult cr = maleoon_try_alloc_cma_scanout(dev, pAllocateInfo, dedicated_img,
+                                                     &em_copy, pMemory);
+         if (cr == VK_SUCCESS)
+            return VK_SUCCESS;
       }
    }
 
@@ -1384,10 +1665,162 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
    return dev->dispatch_table.AllocateMemory(dev->dispatch_handle, &ai, NULL, pMemory);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+maleoon_FreeMemory(VkDevice _device, VkDeviceMemory memory,
+                   const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (memory && dev->cma_mem_map) {
+      simple_mtx_lock(&dev->state_mutex);
+      struct maleoon_cma_mem *cm =
+         _mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
+      if (cm) {
+         _mesa_hash_table_u64_remove(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
+         simple_mtx_unlock(&dev->state_mutex);
+         if (cm->mapped_ptr)
+            munmap(cm->mapped_ptr, (size_t)cm->size);
+         if (cm->dmabuf_fd >= 0)
+            close(cm->dmabuf_fd);
+         free(cm);
+      } else {
+         simple_mtx_unlock(&dev->state_mutex);
+      }
+   }
+   dev->dispatch_table.FreeMemory(dev->dispatch_handle, memory, NULL);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_MapMemory(VkDevice _device, VkDeviceMemory memory,
+                  VkDeviceSize offset, VkDeviceSize size,
+                  VkMemoryMapFlags flags, void **ppData)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (memory && dev->cma_mem_map) {
+      simple_mtx_lock(&dev->state_mutex);
+      struct maleoon_cma_mem *cm =
+         _mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
+      if (cm) {
+         if (offset >= cm->size) {
+            simple_mtx_unlock(&dev->state_mutex);
+            return VK_ERROR_MEMORY_MAP_FAILED;
+         }
+         if (!cm->mapped_ptr) {
+            void *p = mmap(NULL, (size_t)cm->size, PROT_READ | PROT_WRITE,
+                           MAP_SHARED, cm->dmabuf_fd, 0);
+            if (p == MAP_FAILED) {
+               simple_mtx_unlock(&dev->state_mutex);
+               return VK_ERROR_MEMORY_MAP_FAILED;
+            }
+            cm->mapped_ptr = p;
+         }
+         *ppData = (uint8_t *)cm->mapped_ptr + offset;
+         simple_mtx_unlock(&dev->state_mutex);
+         return VK_SUCCESS;
+      }
+      simple_mtx_unlock(&dev->state_mutex);
+   }
+   return dev->dispatch_table.MapMemory(dev->dispatch_handle, memory, offset, size, flags, ppData);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_UnmapMemory(VkDevice _device, VkDeviceMemory memory)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (memory && dev->cma_mem_map) {
+      simple_mtx_lock(&dev->state_mutex);
+      struct maleoon_cma_mem *cm =
+         _mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
+      if (cm) {
+         if (cm->mapped_ptr) {
+            munmap(cm->mapped_ptr, (size_t)cm->size);
+            cm->mapped_ptr = NULL;
+         }
+         simple_mtx_unlock(&dev->state_mutex);
+         return;
+      }
+      simple_mtx_unlock(&dev->state_mutex);
+   }
+   dev->dispatch_table.UnmapMemory(dev->dispatch_handle, memory);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_FlushMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
+                                const VkMappedMemoryRange *pMemoryRanges)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (!memoryRangeCount || !dev->cma_mem_map)
+      return dev->dispatch_table.FlushMappedMemoryRanges(dev->dispatch_handle, memoryRangeCount, pMemoryRanges);
+
+   VkMappedMemoryRange filtered[32];
+   uint32_t n = 0;
+   bool any_cma = false;
+   simple_mtx_lock(&dev->state_mutex);
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      if (_mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)pMemoryRanges[i].memory)) {
+         any_cma = true;
+         continue;
+      }
+      if (n < 32)
+         filtered[n++] = pMemoryRanges[i];
+   }
+   simple_mtx_unlock(&dev->state_mutex);
+
+   if (!any_cma)
+      return dev->dispatch_table.FlushMappedMemoryRanges(dev->dispatch_handle, memoryRangeCount, pMemoryRanges);
+   if (n == 0)
+      return VK_SUCCESS;
+   return dev->dispatch_table.FlushMappedMemoryRanges(dev->dispatch_handle, n, filtered);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+maleoon_InvalidateMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
+                                     const VkMappedMemoryRange *pMemoryRanges)
+{
+   VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (!memoryRangeCount || !dev->cma_mem_map)
+      return dev->dispatch_table.InvalidateMappedMemoryRanges(dev->dispatch_handle, memoryRangeCount, pMemoryRanges);
+
+   VkMappedMemoryRange filtered[32];
+   uint32_t n = 0;
+   bool any_cma = false;
+   simple_mtx_lock(&dev->state_mutex);
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      if (_mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)pMemoryRanges[i].memory)) {
+         any_cma = true;
+         continue;
+      }
+      if (n < 32)
+         filtered[n++] = pMemoryRanges[i];
+   }
+   simple_mtx_unlock(&dev->state_mutex);
+
+   if (!any_cma)
+      return dev->dispatch_table.InvalidateMappedMemoryRanges(dev->dispatch_handle, memoryRangeCount, pMemoryRanges);
+   if (n == 0)
+      return VK_SUCCESS;
+   return dev->dispatch_table.InvalidateMappedMemoryRanges(dev->dispatch_handle, n, filtered);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 maleoon_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pGetFdInfo, int *pFd)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
+   if (pGetFdInfo->memory && dev->cma_mem_map) {
+      simple_mtx_lock(&dev->state_mutex);
+      struct maleoon_cma_mem *cm =
+         _mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)pGetFdInfo->memory);
+      int dup_fd = -1;
+      bool found = (cm != NULL);
+      if (found)
+         dup_fd = fcntl(cm->dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+      simple_mtx_unlock(&dev->state_mutex);
+      if (found) {
+         if (dup_fd < 0)
+            return VK_ERROR_TOO_MANY_OBJECTS;
+         *pFd = dup_fd;
+         return VK_SUCCESS;
+      }
+   }
    VkMemoryGetFdInfoKHR info = *pGetFdInfo;
    info.handleType = maleoon_translate_handle_types(info.handleType);
    return dev->dispatch_table.GetMemoryFdKHR(dev->dispatch_handle, &info, pFd);

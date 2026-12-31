@@ -244,6 +244,18 @@ struct maleoon_tbdr_ds_entry {
    VkDescriptorSet ds;
 };
 
+struct maleoon_export_img_meta {
+   VkFormat format;
+   uint32_t width;
+   uint32_t height;
+};
+
+struct maleoon_cma_mem {
+   int dmabuf_fd;
+   VkDeviceSize size;
+   void *mapped_ptr;
+};
+
 struct maleoon_device {
    struct vk_device vk;
 
@@ -290,6 +302,8 @@ struct maleoon_device {
    struct hash_table_u64 *pipe_map;
    struct hash_table_u64 *qpool_map;
    struct hash_table_u64 *bc_img_map;
+   struct hash_table_u64 *export_img_map;
+   struct hash_table_u64 *cma_mem_map;
    uint64_t fake_qpool_seq;
 
    /* GPU Compute BC1–BC7 decoding state */

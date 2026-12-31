@@ -1,12 +1,17 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "cmpbe_options.h"
 
@@ -366,4 +371,112 @@ void *cmpbe_v2_compile_single_shader(
 	dump_options_and_shaders(seq, opts, 1, srcs, lens, stages, arg5, arg6);
 
 	return g_real_compile_single(opts, shader_src, shader_len, arg3, stage, arg5, arg6, arg7, arg8);
+}
+
+/* ---------------------------------------------------------------------------
+ * Vendor libhvgr.so DRM_MASTER guard (loaded RTLD_LOCAL|RTLD_DEEPBIND)
+ *
+ * Inside vkCreateInstance(), libhvgr.so unconditionally calls
+ * Wsi::DrmInstance::Init() -> open("/dev/dri/card0", O_RDWR|O_CLOEXEC) and
+ * keeps that primary KMS fd open for the lifetime of the VkInstance.
+ * When a KMS compositor (e.g. KWin 6's GpuManager::scanForRenderDevices)
+ * initializes Mesa Zink on /dev/dri/renderD128 BEFORE asking systemd-logind
+ * for /dev/dri/card0, libhvgr.so's open("/dev/dri/card0") accidentally
+ * acquires DRM_MASTER on the unowned primary node, causing logind TakeDevice
+ * to fail with EBUSY ("Device or resource busy") and leaving the display
+ * black.
+ *
+ * Because libmaleoon_cmpbe_shim_v200.so.15 is DT_NEEDED #1 in our private
+ * libhvgr.so copy (ahead of libm_drm.so and libc.so.6), exporting versioned
+ * open@@GLIBC_2.17 here cleanly blocks libhvgr.so from opening /dev/dri/card*
+ * while keeping the host process's own libc/DRM open() completely untouched.
+ * --------------------------------------------------------------------------- */
+
+static inline bool shim_is_primary_drm_card(const char *path) {
+	return path && strncmp(path, "/dev/dri/card", 13) == 0;
+}
+
+static int shim_openat_impl(int dirfd, const char *path, int flags, mode_t mode) {
+	if (shim_is_primary_drm_card(path)) {
+		if (g_log_enabled) {
+			fprintf(stderr, "[cmpbe_shim] blocked vendor open(\"%s\") to protect DRM_MASTER\n", path);
+		}
+		errno = EACCES;
+		return -1;
+	}
+
+	int fd = (int)syscall(__NR_openat, dirfd, path, flags, mode);
+	if (fd < 0 && errno == ENOENT && path && strncmp(path, "/dev/hvgr", 9) == 0) {
+		/* Flatpak --device=dri compatibility: /dev/hvgr0 mirrored at /dev/dri/hvgr0 */
+		char alt[64];
+		if (snprintf(alt, sizeof(alt), "/dev/dri/%s", path + 5) < (int)sizeof(alt)) {
+			int saved = errno;
+			fd = (int)syscall(__NR_openat, dirfd, alt, flags, mode);
+			if (fd < 0)
+				errno = saved;
+		}
+	}
+	return fd;
+}
+
+__attribute__((visibility("default")))
+int maleoon_shim_open(const char *path, int flags, ...) {
+	mode_t mode = 0;
+	if (flags & (O_CREAT | O_TMPFILE)) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, unsigned int);
+		va_end(ap);
+	}
+	return shim_openat_impl(AT_FDCWD, path, flags, mode);
+}
+
+__attribute__((visibility("default")))
+int maleoon_shim_open64(const char *path, int flags, ...) {
+	mode_t mode = 0;
+	if (flags & (O_CREAT | O_TMPFILE)) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, unsigned int);
+		va_end(ap);
+	}
+	return shim_openat_impl(AT_FDCWD, path, flags, mode);
+}
+
+__attribute__((visibility("default")))
+int maleoon_shim_openat(int dirfd, const char *path, int flags, ...) {
+	mode_t mode = 0;
+	if (flags & (O_CREAT | O_TMPFILE)) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, unsigned int);
+		va_end(ap);
+	}
+	return shim_openat_impl(dirfd, path, flags, mode);
+}
+
+__attribute__((visibility("default")))
+int maleoon_shim_openat64(int dirfd, const char *path, int flags, ...) {
+	mode_t mode = 0;
+	if (flags & (O_CREAT | O_TMPFILE)) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, unsigned int);
+		va_end(ap);
+	}
+	return shim_openat_impl(dirfd, path, flags, mode);
+}
+
+__asm__(".symver maleoon_shim_open,open@@GLIBC_2.17");
+__asm__(".symver maleoon_shim_open64,open64@@GLIBC_2.17");
+__asm__(".symver maleoon_shim_openat,openat@@GLIBC_2.17");
+__asm__(".symver maleoon_shim_openat64,openat64@@GLIBC_2.17");
+
+/* Also prevent libhvgr.so Wsi::AllocDeviceHandle -> drmOpen() from opening /dev/dri/card0 */
+__attribute__((visibility("default")))
+int drmOpen(const char *name, const char *busid) {
+	(void)name;
+	(void)busid;
+	errno = EACCES;
+	return -1;
 }

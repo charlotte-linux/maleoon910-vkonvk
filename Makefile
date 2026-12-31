@@ -28,8 +28,9 @@ all: icd
 $(WORK)/libhvgr.so $(WORK)/maleoon_phase0_icd.json $(WORK)/VkLayer_maleoon_zink.json: scripts/setup_phase0_work.py
 	python3 scripts/setup_phase0_work.py
 
-$(WORK)/libmaleoon_cmpbe_shim_v200.so.15: phase0/cmpbe_shim.c phase0/cmpbe_options.h | $(WORK)/libhvgr.so
+$(WORK)/libmaleoon_cmpbe_shim_v200.so.15: phase0/cmpbe_shim.c phase0/cmpbe_options.h phase0/cmpbe_shim.map | $(WORK)/libhvgr.so
 	$(CC) $(CFLAGS) $(SHLIB) -Wl,-soname,libmaleoon_cmpbe_shim_v200.so.15 \
+		-Wl,--version-script=phase0/cmpbe_shim.map \
 		phase0/cmpbe_shim.c -o $@ -ldl
 
 $(WORK)/libvulkan_phase0.so: phase0/vulkan_icd_shim.c | $(WORK)/libhvgr.so
