@@ -8,18 +8,123 @@
 #include "maleoon_entrypoints.h"
 
 /* ---------------- Dynamic Rendering <-> VkRenderPass translation ---------------- */
+static uint32_t
+rp_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct maleoon_rp_key));
+}
+
+static bool
+rp_key_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct maleoon_rp_key)) == 0;
+}
+
+static uint32_t
+fb_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct maleoon_fb_key));
+}
+
+static bool
+fb_key_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct maleoon_fb_key)) == 0;
+}
+
+void
+maleoon_init_rp_fb_caches(struct maleoon_device *dev)
+{
+   dev->rp_map = _mesa_hash_table_create(NULL, rp_key_hash, rp_key_equal);
+   dev->fb_map = _mesa_hash_table_create(NULL, fb_key_hash, fb_key_equal);
+}
+
+void
+maleoon_evict_fbs_for_view(struct maleoon_device *dev, VkImageView imageView)
+{
+   if (!dev->fb_map || !imageView)
+      return;
+   VkFramebuffer stack_dead[32];
+   VkFramebuffer *dead = stack_dead;
+   uint32_t n_dead = 0, cap_dead = 32;
+
+   simple_mtx_lock(&dev->rp_mutex);
+   hash_table_foreach(dev->fb_map, he) {
+      struct maleoon_fb_entry *e = he->data;
+      bool hit = false;
+      for (uint32_t j = 0; j < e->key.n_att; j++) {
+         if (e->views[j] == imageView) {
+            hit = true;
+            break;
+         }
+      }
+      if (hit) {
+         _mesa_hash_table_remove(dev->fb_map, he);
+         if (e->fb) {
+            if (n_dead == cap_dead) {
+               uint32_t nc = cap_dead * 2;
+               VkFramebuffer *na = (dead == stack_dead)
+                                      ? malloc(nc * sizeof(*na))
+                                      : realloc(dead, nc * sizeof(*na));
+               if (na) {
+                  if (dead == stack_dead)
+                     memcpy(na, stack_dead, n_dead * sizeof(*na));
+                  dead = na;
+                  cap_dead = nc;
+               }
+            }
+            if (n_dead < cap_dead)
+               dead[n_dead++] = e->fb;
+         }
+         free(e);
+      }
+   }
+   simple_mtx_unlock(&dev->rp_mutex);
+
+   for (uint32_t i = 0; i < n_dead; i++)
+      dev->dispatch_table.DestroyFramebuffer(dev->dispatch_handle, dead[i], NULL);
+   if (dead != stack_dead)
+      free(dead);
+}
+
+void
+maleoon_destroy_rp_fb_caches(struct maleoon_device *dev)
+{
+   VkDevice vdev = dev->dispatch_handle;
+   if (dev->fb_map) {
+      hash_table_foreach(dev->fb_map, he) {
+         struct maleoon_fb_entry *e = he->data;
+         if (e->fb)
+            dev->dispatch_table.DestroyFramebuffer(vdev, e->fb, NULL);
+         free(e);
+      }
+      _mesa_hash_table_destroy(dev->fb_map, NULL);
+      dev->fb_map = NULL;
+   }
+   if (dev->rp_map) {
+      hash_table_foreach(dev->rp_map, he) {
+         struct maleoon_rp_entry *e = he->data;
+         if (e->rp)
+            dev->dispatch_table.DestroyRenderPass(vdev, e->rp, NULL);
+         free(e);
+      }
+      _mesa_hash_table_destroy(dev->rp_map, NULL);
+      dev->rp_map = NULL;
+   }
+}
+
 VkRenderPass
 maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key *k)
 {
-   simple_mtx_lock(&dev->state_mutex);
-   for (uint32_t i = 0; i < dev->n_rps; i++) {
-      if (memcmp(&dev->rps[i].key, k, sizeof(*k)) == 0) {
-         VkRenderPass rp = dev->rps[i].rp;
-         simple_mtx_unlock(&dev->state_mutex);
-         return rp;
-      }
+   uint32_t hash = rp_key_hash(k);
+   simple_mtx_lock(&dev->rp_mutex);
+   struct hash_entry *he = _mesa_hash_table_search_pre_hashed(dev->rp_map, hash, k);
+   if (he) {
+      VkRenderPass rp = ((struct maleoon_rp_entry *)he->data)->rp;
+      simple_mtx_unlock(&dev->rp_mutex);
+      return rp;
    }
-   simple_mtx_unlock(&dev->state_mutex);
+   simple_mtx_unlock(&dev->rp_mutex);
 
    VkAttachmentDescription atts[17];
    VkAttachmentReference crefs[8];
@@ -34,9 +139,9 @@ maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key
       rrefs[i].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
       if (k->c_fmt[i] == VK_FORMAT_UNDEFINED) {
          crefs[i].attachment = VK_ATTACHMENT_UNUSED;
-         crefs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+         crefs[i].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
          irefs[i].attachment = VK_ATTACHMENT_UNUSED;
-         irefs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+         irefs[i].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       } else {
          VkImageLayout lay = k->c_lay[i] ? k->c_lay[i] : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
          atts[n_att] = (VkAttachmentDescription){
@@ -49,10 +154,15 @@ maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key
             .initialLayout = lay,
             .finalLayout = lay,
          };
+         /* Preserve COLOR_ATTACHMENT_OPTIMAL so Maleoon 910's CrcHandler
+          * (Transaction Elimination) stays active; only fall back to GENERAL
+          * when feedback-loop/local-read explicitly requests GENERAL. */
          crefs[i].attachment = n_att;
-         crefs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+         crefs[i].layout = lay;
          irefs[i].attachment = n_att;
-         irefs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+         irefs[i].layout = (lay == VK_IMAGE_LAYOUT_GENERAL)
+                              ? VK_IMAGE_LAYOUT_GENERAL
+                              : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
          n_att++;
 
          if (k->c_has_resolve[i]) {
@@ -135,79 +245,77 @@ maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key
       return VK_NULL_HANDLE;
    }
 
-   simple_mtx_lock(&dev->state_mutex);
-   if (dev->n_rps == dev->cap_rps) {
-      uint32_t new_cap = dev->cap_rps ? dev->cap_rps * 2 : 256;
-      struct maleoon_rp_entry *nr = realloc(dev->rps, new_cap * sizeof(*nr));
-      if (nr) {
-         dev->rps = nr;
-         dev->cap_rps = new_cap;
-      }
+   struct maleoon_rp_entry *ent = calloc(1, sizeof(*ent));
+   if (!ent)
+      return rp;
+   ent->key = *k;
+   ent->rp = rp;
+
+   simple_mtx_lock(&dev->rp_mutex);
+   he = _mesa_hash_table_search_pre_hashed(dev->rp_map, hash, k);
+   if (he) {
+      VkRenderPass existing = ((struct maleoon_rp_entry *)he->data)->rp;
+      simple_mtx_unlock(&dev->rp_mutex);
+      dev->dispatch_table.DestroyRenderPass(dev->dispatch_handle, rp, NULL);
+      free(ent);
+      return existing;
    }
-   if (dev->n_rps < dev->cap_rps) {
-      dev->rps[dev->n_rps].key = *k;
-      dev->rps[dev->n_rps].rp = rp;
-      dev->n_rps++;
-   }
-   simple_mtx_unlock(&dev->state_mutex);
+   _mesa_hash_table_insert_pre_hashed(dev->rp_map, hash, &ent->key, ent);
+   simple_mtx_unlock(&dev->rp_mutex);
    return rp;
 }
 
 VkFramebuffer
-maleoon_get_or_create_fb(struct maleoon_device *dev, VkRenderPass rp,
-                         uint32_t n_att, const VkImageView *views,
-                         uint32_t w, uint32_t h, uint32_t layers)
+maleoon_get_or_create_fb(struct maleoon_device *dev,
+                         const struct maleoon_fb_key *fk,
+                         const VkImageView *views)
 {
-   simple_mtx_lock(&dev->state_mutex);
-   for (uint32_t i = 0; i < dev->n_fbs; i++) {
-      struct maleoon_fb_entry *e = &dev->fbs[i];
-      if (e->rp == rp && e->n_att == n_att && e->width == w &&
-          e->height == h && e->layers == layers &&
-          memcmp(e->views, views, n_att * sizeof(VkImageView)) == 0) {
-         VkFramebuffer fb = e->fb;
-         simple_mtx_unlock(&dev->state_mutex);
-         return fb;
-      }
+   uint32_t hash = fb_key_hash(fk);
+   simple_mtx_lock(&dev->rp_mutex);
+   struct hash_entry *he = _mesa_hash_table_search_pre_hashed(dev->fb_map, hash, fk);
+   if (he) {
+      VkFramebuffer fb = ((struct maleoon_fb_entry *)he->data)->fb;
+      simple_mtx_unlock(&dev->rp_mutex);
+      return fb;
    }
-   simple_mtx_unlock(&dev->state_mutex);
+   simple_mtx_unlock(&dev->rp_mutex);
 
    VkFramebufferCreateInfo fbci = {
       .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-      .renderPass = rp,
-      .attachmentCount = n_att,
-      .pAttachments = n_att ? views : NULL,
-      .width = w ? w : 1,
-      .height = h ? h : 1,
-      .layers = layers ? layers : 1,
+      .renderPass = fk->rp,
+      .attachmentCount = fk->n_att,
+      .pAttachments = fk->n_att ? views : NULL,
+      .width = fk->width ? fk->width : 1,
+      .height = fk->height ? fk->height : 1,
+      .layers = fk->layers ? fk->layers : 1,
    };
 
    VkFramebuffer fb = VK_NULL_HANDLE;
    VkResult r = dev->dispatch_table.CreateFramebuffer(dev->dispatch_handle, &fbci, NULL, &fb);
    if (r != VK_SUCCESS) {
-      MLOG("CreateFramebuffer failed: %d (%ux%u n_att=%u)", r, w, h, n_att);
+      MLOG("CreateFramebuffer failed: %d (%ux%u n_att=%u)", r, fk->width, fk->height, fk->n_att);
       return VK_NULL_HANDLE;
    }
 
-   simple_mtx_lock(&dev->state_mutex);
-   if (dev->n_fbs == dev->cap_fbs) {
-      uint32_t new_cap = dev->cap_fbs ? dev->cap_fbs * 2 : 256;
-      struct maleoon_fb_entry *nf = realloc(dev->fbs, new_cap * sizeof(*nf));
-      if (nf) {
-         dev->fbs = nf;
-         dev->cap_fbs = new_cap;
-      }
+   struct maleoon_fb_entry *ent = calloc(1, sizeof(*ent));
+   if (!ent)
+      return fb;
+   ent->key = *fk;
+   if (fk->n_att)
+      memcpy(ent->views, views, fk->n_att * sizeof(VkImageView));
+   ent->fb = fb;
+
+   simple_mtx_lock(&dev->rp_mutex);
+   he = _mesa_hash_table_search_pre_hashed(dev->fb_map, hash, fk);
+   if (he) {
+      VkFramebuffer existing = ((struct maleoon_fb_entry *)he->data)->fb;
+      simple_mtx_unlock(&dev->rp_mutex);
+      dev->dispatch_table.DestroyFramebuffer(dev->dispatch_handle, fb, NULL);
+      free(ent);
+      return existing;
    }
-   if (dev->n_fbs < dev->cap_fbs) {
-      struct maleoon_fb_entry *e = &dev->fbs[dev->n_fbs++];
-      e->rp = rp;
-      e->n_att = n_att;
-      e->width = w;
-      e->height = h;
-      e->layers = layers;
-      e->fb = fb;
-      memcpy(e->views, views, n_att * sizeof(VkImageView));
-   }
-   simple_mtx_unlock(&dev->state_mutex);
+   _mesa_hash_table_insert_pre_hashed(dev->fb_map, hash, &ent->key, ent);
+   simple_mtx_unlock(&dev->rp_mutex);
    return fb;
 }
 
@@ -238,7 +346,10 @@ maleoon_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (!pRenderingInfo)
       return;
 
-   struct maleoon_rp_key k = {0};
+   struct maleoon_rp_key k;
+   memset(&k, 0, sizeof(k));
+   struct maleoon_fb_key fk;
+   memset(&fk, 0, sizeof(fk));
    VkImageView views[17] = {0};
    VkClearValue clears[17] = {0};
    uint32_t n_att = 0;
@@ -248,68 +359,103 @@ maleoon_CmdBeginRendering(VkCommandBuffer commandBuffer,
                               (int32_t)pRenderingInfo->renderArea.extent.height);
 
    k.n_color = pRenderingInfo->colorAttachmentCount > 8 ? 8 : pRenderingInfo->colorAttachmentCount;
+   const VkRenderingAttachmentInfo *da = pRenderingInfo->pDepthAttachment;
+   const VkRenderingAttachmentInfo *sa = pRenderingInfo->pStencilAttachment;
+
+   /* Batch all view metadata lookups under a single lock acquisition */
+   simple_mtx_lock(&dev->state_mutex);
    for (uint32_t i = 0; i < k.n_color; i++) {
       const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
       if (!a->imageView) {
          k.c_fmt[i] = VK_FORMAT_UNDEFINED;
          continue;
       }
-      struct maleoon_view_meta vm = {0};
-      if (!maleoon_lookup_view(dev, a->imageView, &vm)) {
-         vm.format = VK_FORMAT_R8G8B8A8_UNORM;
-         vm.samples = VK_SAMPLE_COUNT_1_BIT;
-         vm.width = fb_w;
-         vm.height = fb_h;
+      struct maleoon_view_meta *vm =
+         dev->view_map ? _mesa_hash_table_u64_search(dev->view_map, (uint64_t)(uintptr_t)a->imageView)
+                       : NULL;
+      VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      VkSampleCountFlagBits samp = VK_SAMPLE_COUNT_1_BIT;
+      uint32_t vw = fb_w, vh = fb_h;
+      uint64_t vid = (uint64_t)(uintptr_t)a->imageView;
+      if (vm) {
+         vm->used_in_fb = true;
+         fmt = vm->format;
+         samp = vm->samples;
+         vw = vm->width;
+         vh = vm->height;
+         vid = vm->view_id;
       }
-      k.c_fmt[i] = vm.format;
-      k.c_samp[i] = vm.samples;
+      k.c_fmt[i] = fmt;
+      k.c_samp[i] = samp;
       k.c_load[i] = a->loadOp;
       k.c_store[i] = a->storeOp;
       k.c_lay[i] = maleoon_sanitize_image_layout(a->imageLayout);
       views[n_att] = a->imageView;
+      fk.view_ids[n_att] = vid;
       clears[n_att] = a->clearValue;
-      if (vm.width > fb_w) fb_w = vm.width;
-      if (vm.height > fb_h) fb_h = vm.height;
+      if (vw > fb_w) fb_w = vw;
+      if (vh > fb_h) fb_h = vh;
       n_att++;
 
       if (a->resolveMode != VK_RESOLVE_MODE_NONE && a->resolveImageView != VK_NULL_HANDLE) {
+         struct maleoon_view_meta *rvm =
+            dev->view_map ? _mesa_hash_table_u64_search(dev->view_map, (uint64_t)(uintptr_t)a->resolveImageView)
+                          : NULL;
+         uint64_t rvid = (uint64_t)(uintptr_t)a->resolveImageView;
+         if (rvm) {
+            rvm->used_in_fb = true;
+            rvid = rvm->view_id;
+         }
          k.c_has_resolve[i] = 1;
          views[n_att] = a->resolveImageView;
+         fk.view_ids[n_att] = rvid;
          n_att++;
       }
    }
 
-   const VkRenderingAttachmentInfo *da = pRenderingInfo->pDepthAttachment;
-   const VkRenderingAttachmentInfo *sa = pRenderingInfo->pStencilAttachment;
    if ((da && da->imageView) || (sa && sa->imageView)) {
       VkImageView dv = (da && da->imageView) ? da->imageView : sa->imageView;
-      struct maleoon_view_meta vm = {0};
-      if (!maleoon_lookup_view(dev, dv, &vm)) {
-         vm.format = VK_FORMAT_D24_UNORM_S8_UINT;
-         vm.samples = VK_SAMPLE_COUNT_1_BIT;
-         vm.width = fb_w;
-         vm.height = fb_h;
+      struct maleoon_view_meta *vm =
+         dev->view_map ? _mesa_hash_table_u64_search(dev->view_map, (uint64_t)(uintptr_t)dv)
+                       : NULL;
+      VkFormat fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+      VkSampleCountFlagBits samp = VK_SAMPLE_COUNT_1_BIT;
+      uint32_t vw = fb_w, vh = fb_h;
+      uint64_t vid = (uint64_t)(uintptr_t)dv;
+      if (vm) {
+         vm->used_in_fb = true;
+         fmt = vm->format;
+         samp = vm->samples;
+         vw = vm->width;
+         vh = vm->height;
+         vid = vm->view_id;
       }
-      k.ds_fmt = vm.format;
-      k.ds_samp = vm.samples;
+      k.ds_fmt = fmt;
+      k.ds_samp = samp;
       k.d_load = (da && da->imageView) ? da->loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       k.d_store = (da && da->imageView) ? da->storeOp : VK_ATTACHMENT_STORE_OP_DONT_CARE;
       k.s_load = (sa && sa->imageView) ? sa->loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       k.s_store = (sa && sa->imageView) ? sa->storeOp : VK_ATTACHMENT_STORE_OP_DONT_CARE;
       k.ds_lay = maleoon_sanitize_image_layout((da && da->imageView) ? da->imageLayout : sa->imageLayout);
       views[n_att] = dv;
+      fk.view_ids[n_att] = vid;
       clears[n_att].depthStencil.depth = (da && da->imageView) ? da->clearValue.depthStencil.depth : 1.0f;
       clears[n_att].depthStencil.stencil = (sa && sa->imageView) ? sa->clearValue.depthStencil.stencil : 0;
-      if (vm.width > fb_w) fb_w = vm.width;
-      if (vm.height > fb_h) fb_h = vm.height;
+      if (vw > fb_w) fb_w = vw;
+      if (vh > fb_h) fb_h = vh;
       n_att++;
    }
+   simple_mtx_unlock(&dev->state_mutex);
 
    VkRenderPass rp = maleoon_get_or_create_rp(dev, &k);
    if (!rp)
       return;
-   VkFramebuffer fb = maleoon_get_or_create_fb(dev, rp, n_att, views, fb_w, fb_h,
-                                               pRenderingInfo->layerCount ? pRenderingInfo->layerCount : 1);
+   fk.rp = rp;
+   fk.n_att = n_att;
+   fk.width = fb_w;
+   fk.height = fb_h;
+   fk.layers = pRenderingInfo->layerCount ? pRenderingInfo->layerCount : 1;
+   VkFramebuffer fb = maleoon_get_or_create_fb(dev, &fk, views);
    if (!fb)
       return;
 
@@ -420,9 +566,9 @@ maleoon_CreatePipelineLayout(VkDevice _device,
          for (uint32_t i = 0; i < lm->set_count; i++)
             lm->sets[i] = pCreateInfo->pSetLayouts[i];
          lm->pc_max = pc_max;
-         simple_mtx_lock(&dev->state_mutex);
+         simple_mtx_lock(&dev->pipe_mutex);
          _mesa_hash_table_u64_insert(dev->layout_map, (uint64_t)(uintptr_t)*pPipelineLayout, lm);
-         simple_mtx_unlock(&dev->state_mutex);
+         simple_mtx_unlock(&dev->pipe_mutex);
       }
    }
    return r;
@@ -436,7 +582,7 @@ maleoon_DestroyPipelineLayout(VkDevice _device, VkPipelineLayout pipelineLayout,
    if (!pipelineLayout)
       return;
 
-   simple_mtx_lock(&dev->state_mutex);
+   simple_mtx_lock(&dev->pipe_mutex);
    struct maleoon_layout_meta *lm =
       _mesa_hash_table_u64_search(dev->layout_map, (uint64_t)(uintptr_t)pipelineLayout);
    if (lm) {
@@ -464,7 +610,7 @@ maleoon_DestroyPipelineLayout(VkDevice _device, VkPipelineLayout pipelineLayout,
       if (dev->n_deferred_pl_layouts < dev->cap_deferred_pl_layouts)
          dev->deferred_pl_layouts[dev->n_deferred_pl_layouts++] = pipelineLayout;
    }
-   simple_mtx_unlock(&dev->state_mutex);
+   simple_mtx_unlock(&dev->pipe_mutex);
 }
 
 /* ---------------- Shader Module & Pipelines (SPIR-V sanitize + VS-BDA divisor/XFB + maintenance5) ---------------- */
@@ -604,11 +750,11 @@ create_tbdr_companion_layout(struct maleoon_device *dev, VkPipelineLayout orig_l
    if (!dev->tbdr_dsl)
       return VK_NULL_HANDLE;
    struct maleoon_layout_meta lm_copy = {0};
-   simple_mtx_lock(&dev->state_mutex);
+   simple_mtx_lock(&dev->pipe_mutex);
    struct maleoon_layout_meta *lm =
       orig_layout ? _mesa_hash_table_u64_search(dev->layout_map, (uint64_t)(uintptr_t)orig_layout) : NULL;
    if (lm) lm_copy = *lm;
-   simple_mtx_unlock(&dev->state_mutex);
+   simple_mtx_unlock(&dev->pipe_mutex);
 
    uint32_t tbdr_set = lm_copy.set_count < MALEOON_TBDR_INPUT_SET ? lm_copy.set_count : MALEOON_TBDR_INPUT_SET;
    VkDescriptorSetLayout dsls[6];
@@ -676,7 +822,8 @@ maleoon_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
       }
 
       if (cis[i].renderPass == VK_NULL_HANDLE && pri) {
-         struct maleoon_rp_key k = {0};
+         struct maleoon_rp_key k;
+         memset(&k, 0, sizeof(k));
          VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
          if (cis[i].pMultisampleState && cis[i].pMultisampleState->rasterizationSamples)
             samples = cis[i].pMultisampleState->rasterizationSamples;
@@ -1062,17 +1209,28 @@ maleoon_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
       dev->dispatch_handle, pipelineCache, createInfoCount, cis, NULL, pPipelines);
 
    if (r == VK_SUCCESS) {
-      simple_mtx_lock(&dev->state_mutex);
+      bool any_special = false;
       for (uint32_t i = 0; i < createInfoCount; i++) {
          if (pPipelines[i] && (pmetas[i].has_div || pmetas[i].has_xfb || pmetas[i].tbdr_blend)) {
-            struct maleoon_pipe_meta *pm = calloc(1, sizeof(*pm));
-            if (pm) {
-               *pm = pmetas[i];
-               _mesa_hash_table_u64_insert(dev->pipe_map, (uint64_t)(uintptr_t)pPipelines[i], pm);
-            }
+            any_special = true;
+            break;
          }
       }
-      simple_mtx_unlock(&dev->state_mutex);
+      if (any_special) {
+         simple_mtx_lock(&dev->pipe_mutex);
+         for (uint32_t i = 0; i < createInfoCount; i++) {
+            if (pPipelines[i] && (pmetas[i].has_div || pmetas[i].has_xfb || pmetas[i].tbdr_blend)) {
+               struct maleoon_pipe_meta *pm = calloc(1, sizeof(*pm));
+               if (pm) {
+                  *pm = pmetas[i];
+                  if (!_mesa_hash_table_u64_search(dev->pipe_map, (uint64_t)(uintptr_t)pPipelines[i]))
+                     __atomic_add_fetch(&dev->special_pipe_count, 1, __ATOMIC_RELEASE);
+                  _mesa_hash_table_u64_insert(dev->pipe_map, (uint64_t)(uintptr_t)pPipelines[i], pm);
+               }
+            }
+         }
+         simple_mtx_unlock(&dev->pipe_mutex);
+      }
    }
 
    for (int i = 0; i < n_temp_mods; i++)
@@ -1105,17 +1263,20 @@ maleoon_DestroyPipeline(VkDevice _device, VkPipeline pipeline,
                         const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (pipeline) {
-      simple_mtx_lock(&dev->state_mutex);
+   if (pipeline && __atomic_load_n(&dev->special_pipe_count, __ATOMIC_ACQUIRE) > 0) {
+      VkPipelineLayout tlay = VK_NULL_HANDLE;
+      simple_mtx_lock(&dev->pipe_mutex);
       struct maleoon_pipe_meta *pm =
          _mesa_hash_table_u64_search(dev->pipe_map, (uint64_t)(uintptr_t)pipeline);
       if (pm) {
          _mesa_hash_table_u64_remove(dev->pipe_map, (uint64_t)(uintptr_t)pipeline);
-         if (pm->tbdr_layout)
-            dev->dispatch_table.DestroyPipelineLayout(dev->dispatch_handle, pm->tbdr_layout, NULL);
+         __atomic_sub_fetch(&dev->special_pipe_count, 1, __ATOMIC_RELEASE);
+         tlay = pm->tbdr_layout;
          free(pm);
       }
-      simple_mtx_unlock(&dev->state_mutex);
+      simple_mtx_unlock(&dev->pipe_mutex);
+      if (tlay)
+         dev->dispatch_table.DestroyPipelineLayout(dev->dispatch_handle, tlay, NULL);
    }
    dev->dispatch_table.DestroyPipeline(dev->dispatch_handle, pipeline, NULL);
 }
@@ -1500,16 +1661,20 @@ maleoon_CmdBindPipeline(VkCommandBuffer commandBuffer,
    struct maleoon_device *dev = cb->device;
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       cb->bound_gfx_pipe = pipeline;
-      simple_mtx_lock(&dev->state_mutex);
-      struct maleoon_pipe_meta *pm =
-         pipeline ? _mesa_hash_table_u64_search(dev->pipe_map, (uint64_t)(uintptr_t)pipeline) : NULL;
-      if (pm) {
-         cb->bound_pipe = *pm;
-         cb->has_bound_pipe = true;
+      if (pipeline && __atomic_load_n(&dev->special_pipe_count, __ATOMIC_ACQUIRE) > 0) {
+         simple_mtx_lock(&dev->pipe_mutex);
+         struct maleoon_pipe_meta *pm =
+            _mesa_hash_table_u64_search(dev->pipe_map, (uint64_t)(uintptr_t)pipeline);
+         if (pm) {
+            cb->bound_pipe = *pm;
+            cb->has_bound_pipe = true;
+         } else {
+            cb->has_bound_pipe = false;
+         }
+         simple_mtx_unlock(&dev->pipe_mutex);
       } else {
          cb->has_bound_pipe = false;
       }
-      simple_mtx_unlock(&dev->state_mutex);
    } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
       cb->bound_comp_pipe = pipeline;
    }

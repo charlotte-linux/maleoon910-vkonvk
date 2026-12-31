@@ -202,6 +202,8 @@ struct maleoon_view_meta {
    VkSampleCountFlagBits samples;
    uint32_t width;
    uint32_t height;
+   uint64_t view_id;
+   bool used_in_fb;
 };
 
 struct maleoon_rp_key {
@@ -211,7 +213,6 @@ struct maleoon_rp_key {
    VkAttachmentLoadOp c_load[8];
    VkAttachmentStoreOp c_store[8];
    VkImageLayout c_lay[8];
-   uint8_t c_has_resolve[8];
    VkFormat ds_fmt;
    VkSampleCountFlagBits ds_samp;
    VkAttachmentLoadOp d_load;
@@ -219,6 +220,7 @@ struct maleoon_rp_key {
    VkAttachmentLoadOp s_load;
    VkAttachmentStoreOp s_store;
    VkImageLayout ds_lay;
+   uint8_t c_has_resolve[8];
 };
 
 struct maleoon_rp_entry {
@@ -226,12 +228,17 @@ struct maleoon_rp_entry {
    VkRenderPass rp;
 };
 
-struct maleoon_fb_entry {
+struct maleoon_fb_key {
    VkRenderPass rp;
+   uint64_t view_ids[17];
    uint32_t n_att;
    uint32_t width;
    uint32_t height;
    uint32_t layers;
+};
+
+struct maleoon_fb_entry {
+   struct maleoon_fb_key key;
    VkImageView views[17];
    VkFramebuffer fb;
 };
@@ -272,7 +279,15 @@ struct maleoon_device {
    simple_mtx_t cmd_mutex;
    struct list_head cmd_buffers;
 
+   /* Non-nested fine-grained locks to eliminate hot-path contention:
+    * - tmpl_mutex: tmpl_map (UpdateDescriptorSetWithTemplate)
+    * - pipe_mutex: pipe_map, layout_map, deferred_pl_layouts (CmdBindPipeline)
+    * - rp_mutex:   rp_map, fb_map (CmdBeginRendering / DestroyImageView)
+    * - state_mutex: remaining metadata maps and lazy resource init */
    simple_mtx_t state_mutex;
+   simple_mtx_t tmpl_mutex;
+   simple_mtx_t pipe_mutex;
+   simple_mtx_t rp_mutex;
 
    /* Dummy zeroed resources for VK_EXT_robustness2 nullDescriptor */
    VkBuffer dummy_buf;
@@ -312,17 +327,19 @@ struct maleoon_device {
    struct hash_table_u64 *view_map;
    struct hash_table_u64 *tmpl_map;
    uint64_t fake_qpool_seq;
+   uint64_t view_seq;
+
+   /* Lockless fast-path counters (updated under corresponding mutex) */
+   uint32_t special_pipe_count;
+   uint32_t bc_img_count;
+   uint32_t cma_mem_count;
 
    /* GPU Compute BC1–BC7 decoding state */
    struct maleoon_bc_state bc;
 
-   /* Dynamic rendering / render pass / framebuffer side tables */
-   struct maleoon_rp_entry *rps;
-   uint32_t n_rps;
-   uint32_t cap_rps;
-   struct maleoon_fb_entry *fbs;
-   uint32_t n_fbs;
-   uint32_t cap_fbs;
+   /* Dynamic rendering / render pass / framebuffer O(1) caches (protected by rp_mutex) */
+   struct hash_table *rp_map;
+   struct hash_table *fb_map;
 
    /* Deferred layout destruction: libhvgr.so stores raw unrefcounted
     * Core::DescriptorSetLayout* / PipelineLayout* pointers inside live
@@ -352,9 +369,12 @@ void maleoon_ensure_aux_ring(struct maleoon_device *dev);
 VkDeviceAddress maleoon_lookup_buf_bda(struct maleoon_device *dev, VkBuffer buf, VkDeviceSize *out_size);
 void maleoon_flush_xfb_counter_updates(struct maleoon_cmd_buffer *cb);
 VkRenderPass maleoon_get_or_create_rp(struct maleoon_device *dev, const struct maleoon_rp_key *k);
-VkFramebuffer maleoon_get_or_create_fb(struct maleoon_device *dev, VkRenderPass rp,
-                                       uint32_t n_att, const VkImageView *views,
-                                       uint32_t w, uint32_t h, uint32_t layers);
+VkFramebuffer maleoon_get_or_create_fb(struct maleoon_device *dev,
+                                       const struct maleoon_fb_key *fk,
+                                       const VkImageView *views);
+void maleoon_init_rp_fb_caches(struct maleoon_device *dev);
+void maleoon_evict_fbs_for_view(struct maleoon_device *dev, VkImageView imageView);
+void maleoon_destroy_rp_fb_caches(struct maleoon_device *dev);
 bool maleoon_lookup_view(struct maleoon_device *dev, VkImageView view, struct maleoon_view_meta *out);
 
 extern const struct vk_instance_extension_table maleoon_instance_extensions;

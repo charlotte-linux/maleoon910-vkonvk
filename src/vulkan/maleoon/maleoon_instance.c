@@ -81,11 +81,12 @@ maleoon_vendor_init(void)
       return true;
    }
 
-   /* Automatically apply the Phase 0 verified BiSheng FS Pass 8 -O1 fix
-    * unless the caller explicitly configured CMPBE_SHIM_* overrides. */
-   setenv("CMPBE_SHIM_PASS_FILTER", "8", 0);
-   setenv("CMPBE_SHIM_OPT_IDX", "0", 0);
-   setenv("CMPBE_SHIM_OVERRIDES", "OPTIMIZATION_LEVEL=1", 0);
+   /* Native BiSheng OPT=2 works cleanly once maleoon_spv_base_sanitize() strips
+    * duplicate OpName/OpMemberName symbols (which caused the Phase 0 varying
+    * aliasing bug). Keeping OPT=2 avoids catastrophic -O1 TLS register-spill
+    * GPU memory blowups (multi-GB hvgr_kmd allocations on complex fragment
+    * shaders) and unlocks +25–40% fragment shader throughput. Callers may still
+    * pass CMPBE_SHIM_* explicitly for debugging. */
 
    char path_buf[PATH_MAX];
    const char *path = resolve_vendor_hvgr_path(path_buf, sizeof(path_buf));

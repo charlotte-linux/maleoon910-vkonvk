@@ -57,7 +57,8 @@ is_emulated_device_feature_stype(VkStructureType st)
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES ||
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES ||
           st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES ||
-          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT;
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT ||
+          st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
 }
 
 static uint32_t
@@ -243,6 +244,9 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->cmd_mutex, mtx_plain);
    list_inithead(&dev->cmd_buffers);
    simple_mtx_init(&dev->state_mutex, mtx_plain);
+   simple_mtx_init(&dev->tmpl_mutex, mtx_plain);
+   simple_mtx_init(&dev->pipe_mutex, mtx_plain);
+   simple_mtx_init(&dev->rp_mutex, mtx_plain);
 
    struct vk_device_dispatch_table dispatch_table;
    vk_device_dispatch_table_from_entrypoints(
@@ -255,6 +259,9 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    VkResult result = vk_device_init(&dev->vk, &pdev->vk, &dispatch_table,
                                     pCreateInfo, pAllocator);
    if (result != VK_SUCCESS) {
+      simple_mtx_destroy(&dev->rp_mutex);
+      simple_mtx_destroy(&dev->pipe_mutex);
+      simple_mtx_destroy(&dev->tmpl_mutex);
       simple_mtx_destroy(&dev->state_mutex);
       simple_mtx_destroy(&dev->cmd_mutex);
       vk_free2(&pdev->instance->vk.alloc, pAllocator, dev);
@@ -385,6 +392,9 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS) {
       mesa_loge("maleoon-vkonvk: vendor vkCreateDevice failed: %d", result);
       vk_device_finish(&dev->vk);
+      simple_mtx_destroy(&dev->rp_mutex);
+      simple_mtx_destroy(&dev->pipe_mutex);
+      simple_mtx_destroy(&dev->tmpl_mutex);
       simple_mtx_destroy(&dev->state_mutex);
       simple_mtx_destroy(&dev->cmd_mutex);
       vk_free2(&pdev->instance->vk.alloc, pAllocator, dev);
@@ -442,6 +452,7 @@ maleoon_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->img_map = _mesa_hash_table_u64_create(NULL);
    dev->view_map = _mesa_hash_table_u64_create(NULL);
    dev->tmpl_map = _mesa_hash_table_u64_create(NULL);
+   maleoon_init_rp_fb_caches(dev);
 
    maleoon_init_dummy_resources(dev);
 
@@ -507,6 +518,9 @@ fail_queues:
    }
    dev->dispatch_table.DestroyDevice(dev->dispatch_handle, NULL);
    vk_device_finish(&dev->vk);
+   simple_mtx_destroy(&dev->rp_mutex);
+   simple_mtx_destroy(&dev->pipe_mutex);
+   simple_mtx_destroy(&dev->tmpl_mutex);
    simple_mtx_destroy(&dev->state_mutex);
    simple_mtx_destroy(&dev->cmd_mutex);
    vk_free2(&pdev->instance->vk.alloc, pAllocator, dev);
@@ -524,14 +538,7 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (vdev && dev->dispatch_table.DeviceWaitIdle)
       dev->dispatch_table.DeviceWaitIdle(vdev);
 
-   for (uint32_t i = 0; i < dev->n_fbs; i++)
-      if (dev->fbs[i].fb) dev->dispatch_table.DestroyFramebuffer(vdev, dev->fbs[i].fb, NULL);
-   free(dev->fbs);
-   dev->fbs = NULL;
-   for (uint32_t i = 0; i < dev->n_rps; i++)
-      if (dev->rps[i].rp) dev->dispatch_table.DestroyRenderPass(vdev, dev->rps[i].rp, NULL);
-   free(dev->rps);
-   dev->rps = NULL;
+   maleoon_destroy_rp_fb_caches(dev);
 
    if (dev->tbdr_pool) dev->dispatch_table.DestroyDescriptorPool(vdev, dev->tbdr_pool, NULL);
    if (dev->tbdr_dsl) dev->dispatch_table.DestroyDescriptorSetLayout(vdev, dev->tbdr_dsl, NULL);
@@ -659,6 +666,9 @@ maleoon_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       dev->dispatch_table.DestroyDevice(dev->dispatch_handle, NULL);
 
    vk_device_finish(&dev->vk);
+   simple_mtx_destroy(&dev->rp_mutex);
+   simple_mtx_destroy(&dev->pipe_mutex);
+   simple_mtx_destroy(&dev->tmpl_mutex);
    simple_mtx_destroy(&dev->state_mutex);
    simple_mtx_destroy(&dev->cmd_mutex);
    vk_free2(&dev->physical->instance->vk.alloc, pAllocator, dev);
@@ -929,12 +939,16 @@ maleoon_QueueSubmit(VkQueue _queue, uint32_t submitCount,
       return r;
    }
 
-   VkSubmitInfo *subs = calloc(submitCount, sizeof(VkSubmitInfo));
+   VkSubmitInfo stack_subs[4];
+   VkCommandBuffer stack_cbs[16];
+   VkSubmitInfo *subs = submitCount <= 4 ? stack_subs : calloc(submitCount, sizeof(VkSubmitInfo));
    uint32_t total_cbs = 0;
    for (uint32_t i = 0; i < submitCount; i++)
       total_cbs += pSubmits[i].commandBufferCount;
 
-   VkCommandBuffer *cbs = total_cbs ? calloc(total_cbs, sizeof(VkCommandBuffer)) : NULL;
+   VkCommandBuffer *cbs = NULL;
+   if (total_cbs)
+      cbs = total_cbs <= 16 ? stack_cbs : calloc(total_cbs, sizeof(VkCommandBuffer));
    uint32_t off = 0;
    for (uint32_t i = 0; i < submitCount; i++) {
       subs[i] = pSubmits[i];
@@ -952,8 +966,10 @@ maleoon_QueueSubmit(VkQueue _queue, uint32_t submitCount,
    VkResult r = q->device->dispatch_table.QueueSubmit(q->dispatch_handle,
                                                       submitCount, subs, fence);
    simple_mtx_unlock(&q->submit_mutex);
-   free(cbs);
-   free(subs);
+   if (cbs && cbs != stack_cbs)
+      free(cbs);
+   if (subs != stack_subs)
+      free(subs);
    return r;
 }
 
@@ -972,13 +988,16 @@ maleoon_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
       return r;
    }
 
-   VkSubmitInfo2 *subs = calloc(submitCount, sizeof(VkSubmitInfo2));
+   VkSubmitInfo2 stack_subs[4];
+   VkCommandBufferSubmitInfo stack_cbis[16];
+   VkSubmitInfo2 *subs = submitCount <= 4 ? stack_subs : calloc(submitCount, sizeof(VkSubmitInfo2));
    uint32_t total_cbs = 0;
    for (uint32_t i = 0; i < submitCount; i++)
       total_cbs += pSubmits[i].commandBufferInfoCount;
 
-   VkCommandBufferSubmitInfo *cbis =
-      total_cbs ? calloc(total_cbs, sizeof(VkCommandBufferSubmitInfo)) : NULL;
+   VkCommandBufferSubmitInfo *cbis = NULL;
+   if (total_cbs)
+      cbis = total_cbs <= 16 ? stack_cbis : calloc(total_cbs, sizeof(VkCommandBufferSubmitInfo));
    uint32_t off = 0;
    for (uint32_t i = 0; i < submitCount; i++) {
       subs[i] = pSubmits[i];
@@ -996,8 +1015,10 @@ maleoon_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    simple_mtx_lock(&q->submit_mutex);
    VkResult r = fn(q->dispatch_handle, submitCount, subs, fence);
    simple_mtx_unlock(&q->submit_mutex);
-   free(cbis);
-   free(subs);
+   if (cbis && cbis != stack_cbis)
+      free(cbis);
+   if (subs != stack_subs)
+      free(subs);
    return r;
 }
 
@@ -1316,6 +1337,8 @@ maleoon_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
             meta->mip_levels = pCreateInfo->mipLevels ? pCreateInfo->mipLevels : 1;
             meta->array_layers = pCreateInfo->arrayLayers ? pCreateInfo->arrayLayers : 1;
             meta->is_srgb = maleoon_bc_is_srgb(pCreateInfo->format);
+            if (!_mesa_hash_table_u64_search(dev->bc_img_map, (uint64_t)(uintptr_t)*pImage))
+               __atomic_add_fetch(&dev->bc_img_count, 1, __ATOMIC_RELEASE);
             _mesa_hash_table_u64_insert(dev->bc_img_map, (uint64_t)(uintptr_t)*pImage, meta);
          }
       }
@@ -1442,6 +1465,8 @@ maleoon_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateIn
             vm->samples = samples;
             vm->width = w;
             vm->height = h;
+            vm->view_id = ++dev->view_seq;
+            vm->used_in_fb = false;
             _mesa_hash_table_u64_insert(dev->view_map, (uint64_t)(uintptr_t)*pView, vm);
          }
       }
@@ -1456,36 +1481,26 @@ maleoon_DestroyImageView(VkDevice _device, VkImageView imageView,
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
    if (imageView) {
+      bool used_in_fb = false;
       simple_mtx_lock(&dev->state_mutex);
       if (dev->view_map) {
          struct maleoon_view_meta *vm =
             _mesa_hash_table_u64_search(dev->view_map, (uint64_t)(uintptr_t)imageView);
          if (vm) {
+            used_in_fb = vm->used_in_fb;
             _mesa_hash_table_u64_remove(dev->view_map, (uint64_t)(uintptr_t)imageView);
             free(vm);
          }
       }
-      for (int i = 0; i < MALEOON_MAX_TBDR_DS; i++) {
-         if (dev->tbdr_ds_cache[i].view == imageView)
-            dev->tbdr_ds_cache[i].view = VK_NULL_HANDLE;
-      }
-      for (uint32_t i = 0; i < dev->n_fbs; ) {
-         bool hit = false;
-         for (uint32_t j = 0; j < dev->fbs[i].n_att; j++) {
-            if (dev->fbs[i].views[j] == imageView) {
-               hit = true;
-               break;
-            }
-         }
-         if (hit) {
-            if (dev->fbs[i].fb)
-               dev->dispatch_table.DestroyFramebuffer(dev->dispatch_handle, dev->fbs[i].fb, NULL);
-            dev->fbs[i] = dev->fbs[--dev->n_fbs];
-         } else {
-            i++;
+      if (used_in_fb) {
+         for (int i = 0; i < MALEOON_MAX_TBDR_DS; i++) {
+            if (dev->tbdr_ds_cache[i].view == imageView)
+               dev->tbdr_ds_cache[i].view = VK_NULL_HANDLE;
          }
       }
       simple_mtx_unlock(&dev->state_mutex);
+      if (used_in_fb)
+         maleoon_evict_fbs_for_view(dev, imageView);
    }
    dev->dispatch_table.DestroyImageView(dev->dispatch_handle, imageView, NULL);
 }
@@ -1723,6 +1738,8 @@ maleoon_try_alloc_cma_scanout(struct maleoon_device *dev,
    cm->size = dumb.size;
 
    simple_mtx_lock(&dev->state_mutex);
+   if (!_mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory))
+      __atomic_add_fetch(&dev->cma_mem_count, 1, __ATOMIC_RELEASE);
    _mesa_hash_table_u64_insert(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory, cm);
    simple_mtx_unlock(&dev->state_mutex);
 
@@ -1903,6 +1920,8 @@ maleoon_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateIn
             cm->dmabuf_fd = saved_import_fd;
             cm->size = map_sz;
             simple_mtx_lock(&dev->state_mutex);
+            if (!_mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory))
+               __atomic_add_fetch(&dev->cma_mem_count, 1, __ATOMIC_RELEASE);
             _mesa_hash_table_u64_insert(dev->cma_mem_map, (uint64_t)(uintptr_t)*pMemory, cm);
             simple_mtx_unlock(&dev->state_mutex);
             MLOG("Tracked imported dmabuf fd=%d (saved=%d size=%llu) mem=%p",
@@ -1922,12 +1941,14 @@ maleoon_FreeMemory(VkDevice _device, VkDeviceMemory memory,
                    const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (memory && dev->cma_mem_map) {
+   if (memory && dev->cma_mem_map &&
+       __atomic_load_n(&dev->cma_mem_count, __ATOMIC_ACQUIRE) > 0) {
       simple_mtx_lock(&dev->state_mutex);
       struct maleoon_cma_mem *cm =
          _mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
       if (cm) {
          _mesa_hash_table_u64_remove(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
+         __atomic_sub_fetch(&dev->cma_mem_count, 1, __ATOMIC_RELEASE);
          simple_mtx_unlock(&dev->state_mutex);
          if (cm->mapped_ptr)
             munmap(cm->mapped_ptr, (size_t)cm->size);
@@ -1947,7 +1968,8 @@ maleoon_MapMemory(VkDevice _device, VkDeviceMemory memory,
                   VkMemoryMapFlags flags, void **ppData)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (memory && dev->cma_mem_map) {
+   if (memory && dev->cma_mem_map &&
+       __atomic_load_n(&dev->cma_mem_count, __ATOMIC_ACQUIRE) > 0) {
       simple_mtx_lock(&dev->state_mutex);
       struct maleoon_cma_mem *cm =
          _mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
@@ -1978,7 +2000,8 @@ VKAPI_ATTR void VKAPI_CALL
 maleoon_UnmapMemory(VkDevice _device, VkDeviceMemory memory)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (memory && dev->cma_mem_map) {
+   if (memory && dev->cma_mem_map &&
+       __atomic_load_n(&dev->cma_mem_count, __ATOMIC_ACQUIRE) > 0) {
       simple_mtx_lock(&dev->state_mutex);
       struct maleoon_cma_mem *cm =
          _mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)memory);
@@ -2000,7 +2023,8 @@ maleoon_FlushMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
                                 const VkMappedMemoryRange *pMemoryRanges)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (!memoryRangeCount || !dev->cma_mem_map)
+   if (!memoryRangeCount || !dev->cma_mem_map ||
+       __atomic_load_n(&dev->cma_mem_count, __ATOMIC_ACQUIRE) == 0)
       return dev->dispatch_table.FlushMappedMemoryRanges(dev->dispatch_handle, memoryRangeCount, pMemoryRanges);
 
    VkMappedMemoryRange filtered[32];
@@ -2029,7 +2053,8 @@ maleoon_InvalidateMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount
                                      const VkMappedMemoryRange *pMemoryRanges)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (!memoryRangeCount || !dev->cma_mem_map)
+   if (!memoryRangeCount || !dev->cma_mem_map ||
+       __atomic_load_n(&dev->cma_mem_count, __ATOMIC_ACQUIRE) == 0)
       return dev->dispatch_table.InvalidateMappedMemoryRanges(dev->dispatch_handle, memoryRangeCount, pMemoryRanges);
 
    VkMappedMemoryRange filtered[32];
@@ -2057,7 +2082,8 @@ VKAPI_ATTR VkResult VKAPI_CALL
 maleoon_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pGetFdInfo, int *pFd)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (pGetFdInfo->memory && dev->cma_mem_map) {
+   if (pGetFdInfo->memory && dev->cma_mem_map &&
+       __atomic_load_n(&dev->cma_mem_count, __ATOMIC_ACQUIRE) > 0) {
       simple_mtx_lock(&dev->state_mutex);
       struct maleoon_cma_mem *cm =
          _mesa_hash_table_u64_search(dev->cma_mem_map, (uint64_t)(uintptr_t)pGetFdInfo->memory);
@@ -2187,42 +2213,50 @@ maleoon_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
                       const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
-   if (pCreateInfo->borderColor != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
-       pCreateInfo->borderColor != VK_BORDER_COLOR_INT_CUSTOM_EXT &&
-       !vk_find_struct_const(pCreateInfo->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT)) {
+   bool has_non_seamless =
+      (pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT) != 0;
+   bool has_custom_bc =
+      pCreateInfo->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
+      pCreateInfo->borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT ||
+      vk_find_struct_const(pCreateInfo->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) != NULL;
+
+   if (!has_non_seamless && !has_custom_bc)
       return dev->dispatch_table.CreateSampler(dev->dispatch_handle, pCreateInfo, NULL, pSampler);
-   }
 
    VkSamplerCreateInfo sci = *pCreateInfo;
-   const VkSamplerCustomBorderColorCreateInfoEXT *cb =
-      vk_find_struct_const(pCreateInfo->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
-   bool is_int = (sci.borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT);
-   if (cb) {
-      if (is_int) {
-         bool rgb_nz = (cb->customBorderColor.int32[0] || cb->customBorderColor.int32[1] ||
-                        cb->customBorderColor.int32[2]);
-         bool a_nz = (cb->customBorderColor.int32[3] != 0);
-         sci.borderColor = rgb_nz ? VK_BORDER_COLOR_INT_OPAQUE_WHITE :
-                           (a_nz ? VK_BORDER_COLOR_INT_OPAQUE_BLACK :
-                                   VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
-      } else {
-         float lum = cb->customBorderColor.float32[0] + cb->customBorderColor.float32[1] +
-                     cb->customBorderColor.float32[2];
-         float a = cb->customBorderColor.float32[3];
-         sci.borderColor = (lum > 1.5f) ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE :
-                           ((a > 0.5f) ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK :
-                                         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
-      }
-   } else {
-      sci.borderColor = is_int ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK :
-                                 VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-   }
+   sci.flags &= ~VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
 
-   /* Strip SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT from pNext */
-   const VkBaseInStructure *pn = sci.pNext;
-   while (pn && pn->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT)
-      pn = pn->pNext;
-   sci.pNext = pn;
+   if (has_custom_bc) {
+      const VkSamplerCustomBorderColorCreateInfoEXT *cb =
+         vk_find_struct_const(pCreateInfo->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+      bool is_int = (sci.borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT);
+      if (cb) {
+         if (is_int) {
+            bool rgb_nz = (cb->customBorderColor.int32[0] || cb->customBorderColor.int32[1] ||
+                           cb->customBorderColor.int32[2]);
+            bool a_nz = (cb->customBorderColor.int32[3] != 0);
+            sci.borderColor = rgb_nz ? VK_BORDER_COLOR_INT_OPAQUE_WHITE :
+                              (a_nz ? VK_BORDER_COLOR_INT_OPAQUE_BLACK :
+                                      VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+         } else {
+            float lum = cb->customBorderColor.float32[0] + cb->customBorderColor.float32[1] +
+                        cb->customBorderColor.float32[2];
+            float a = cb->customBorderColor.float32[3];
+            sci.borderColor = (lum > 1.5f) ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE :
+                              ((a > 0.5f) ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK :
+                                            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+         }
+      } else {
+         sci.borderColor = is_int ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK :
+                                    VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      }
+
+      /* Strip SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT from pNext */
+      const VkBaseInStructure *pn = sci.pNext;
+      while (pn && pn->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT)
+         pn = pn->pNext;
+      sci.pNext = pn;
+   }
    return dev->dispatch_table.CreateSampler(dev->dispatch_handle, &sci, NULL, pSampler);
 }
 
@@ -2231,9 +2265,11 @@ maleoon_CmdSetLineStipple(VkCommandBuffer commandBuffer,
                           uint32_t lineStippleFactor,
                           uint16_t lineStipplePattern)
 {
-   (void)commandBuffer;
-   (void)lineStippleFactor;
-   (void)lineStipplePattern;
+   VK_FROM_HANDLE(maleoon_cmd_buffer, cb, commandBuffer);
+   if (cb->device->dispatch_table.CmdSetLineStipple) {
+      cb->device->dispatch_table.CmdSetLineStipple(
+         cb->dispatch_handle, lineStippleFactor, lineStipplePattern);
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -2410,7 +2446,7 @@ maleoon_CreateDescriptorUpdateTemplate(
             memcpy(tm->entries, pCreateInfo->pDescriptorUpdateEntries,
                    tm->count * sizeof(VkDescriptorUpdateTemplateEntry));
             tm->max_bytes = max_b;
-            simple_mtx_lock(&dev->state_mutex);
+            simple_mtx_lock(&dev->tmpl_mutex);
             struct maleoon_tmpl_meta *old =
                _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)tm->tmpl);
             if (old) {
@@ -2418,7 +2454,7 @@ maleoon_CreateDescriptorUpdateTemplate(
                free(old);
             }
             _mesa_hash_table_u64_insert(dev->tmpl_map, (uint64_t)(uintptr_t)tm->tmpl, tm);
-            simple_mtx_unlock(&dev->state_mutex);
+            simple_mtx_unlock(&dev->tmpl_mutex);
          } else {
             free(tm);
          }
@@ -2470,7 +2506,7 @@ maleoon_DestroyDescriptorUpdateTemplate(VkDevice _device,
 {
    VK_FROM_HANDLE(maleoon_device, dev, _device);
    if (descriptorUpdateTemplate) {
-      simple_mtx_lock(&dev->state_mutex);
+      simple_mtx_lock(&dev->tmpl_mutex);
       struct maleoon_tmpl_meta *tm =
          _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)descriptorUpdateTemplate);
       if (tm) {
@@ -2478,7 +2514,7 @@ maleoon_DestroyDescriptorUpdateTemplate(VkDevice _device,
          free(tm->entries);
          free(tm);
       }
-      simple_mtx_unlock(&dev->state_mutex);
+      simple_mtx_unlock(&dev->tmpl_mutex);
    }
    dev->dispatch_table.DestroyDescriptorUpdateTemplate(dev->dispatch_handle,
                                                        descriptorUpdateTemplate, NULL);
@@ -2497,11 +2533,11 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
       return;
    }
 
-   simple_mtx_lock(&dev->state_mutex);
+   simple_mtx_lock(&dev->tmpl_mutex);
    struct maleoon_tmpl_meta *m =
       _mesa_hash_table_u64_search(dev->tmpl_map, (uint64_t)(uintptr_t)descriptorUpdateTemplate);
    if (!m || !m->max_bytes) {
-      simple_mtx_unlock(&dev->state_mutex);
+      simple_mtx_unlock(&dev->tmpl_mutex);
       dev->dispatch_table.UpdateDescriptorSetWithTemplate(
          dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
       return;
@@ -2558,15 +2594,16 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
    }
 
    if (!need_patch) {
-      simple_mtx_unlock(&dev->state_mutex);
+      simple_mtx_unlock(&dev->tmpl_mutex);
       dev->dispatch_table.UpdateDescriptorSetWithTemplate(
          dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
       return;
    }
 
-   uint8_t *copy = malloc(m->max_bytes);
+   uint8_t stack_copy[1024];
+   uint8_t *copy = m->max_bytes <= sizeof(stack_copy) ? stack_copy : malloc(m->max_bytes);
    if (!copy) {
-      simple_mtx_unlock(&dev->state_mutex);
+      simple_mtx_unlock(&dev->tmpl_mutex);
       dev->dispatch_table.UpdateDescriptorSetWithTemplate(
          dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, pData);
       return;
@@ -2614,11 +2651,12 @@ maleoon_UpdateDescriptorSetWithTemplate(VkDevice _device,
          }
       }
    }
-   simple_mtx_unlock(&dev->state_mutex);
+   simple_mtx_unlock(&dev->tmpl_mutex);
 
    dev->dispatch_table.UpdateDescriptorSetWithTemplate(
       dev->dispatch_handle, descriptorSet, descriptorUpdateTemplate, copy);
-   free(copy);
+   if (copy != stack_copy)
+      free(copy);
 }
 
 /* ---------------- Feedback-loop image layout sanitization on barriers & image ops ---------------- */

@@ -46,6 +46,7 @@ const struct vk_device_extension_table maleoon_emulated_device_extensions = {
    .EXT_tooling_info = true,
    .KHR_shader_non_semantic_info = true,
    .EXT_attachment_feedback_loop_layout = true,
+   .EXT_non_seamless_cube_map = true,
 };
 
 /* Vendor extensions intentionally hidden (broken or unsupported under Zink/WSI) */
@@ -292,15 +293,28 @@ maleoon_fill_extra_props(VkBaseOutStructure *pNext)
          m5->earlyFragmentMultisampleCoverageAfterSampleCounting = VK_FALSE;
          m5->earlyFragmentSampleMaskTestBeforeSampleCounting = VK_FALSE;
          m5->depthStencilSwizzleOneSupport = VK_FALSE;
-         m5->polygonModePointSize = VK_FALSE;
+         m5->polygonModePointSize = VK_TRUE;
          m5->nonStrictSinglePixelWideLinesUseParallelogram = VK_FALSE;
          m5->nonStrictWideLinesUseParallelogram = VK_FALSE;
          break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
          VkPhysicalDeviceDriverProperties *drv = (VkPhysicalDeviceDriverProperties *)n;
+         /* Report MESA_PANVK driverID: Mesa WSI handles DMA-BUF implicit sync
+          * in hardware via SYNC_FD (verified on hvgr_timeline), so Zink skips
+          * its per-frame CPU vkWaitForFences stall while keeping TBDR
+          * track_renderpasses=true, linear modifiers, and CRC-friendly layouts. */
+         drv->driverID = VK_DRIVER_ID_MESA_PANVK;
          snprintf(drv->driverName, sizeof(drv->driverName), "Maleoon 910 vkonvk");
          snprintf(drv->driverInfo, sizeof(drv->driverInfo), "Mesa 26.3 vkonvk over libhvgr B250");
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
+         VkPhysicalDeviceVulkan12Properties *p12 =
+            (VkPhysicalDeviceVulkan12Properties *)n;
+         p12->driverID = VK_DRIVER_ID_MESA_PANVK;
+         snprintf(p12->driverName, sizeof(p12->driverName), "Maleoon 910 vkonvk");
+         snprintf(p12->driverInfo, sizeof(p12->driverInfo), "Mesa 26.3 vkonvk over libhvgr B250");
          break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT: {
@@ -419,7 +433,7 @@ maleoon_fill_extra_features(const struct maleoon_physical_device *pdev,
          VkPhysicalDeviceRobustness2FeaturesEXT *rf =
             (VkPhysicalDeviceRobustness2FeaturesEXT *)n;
          rf->robustBufferAccess2 = VK_FALSE;
-         rf->robustImageAccess2 = VK_FALSE;
+         rf->robustImageAccess2 = VK_TRUE;
          rf->nullDescriptor = VK_TRUE;
          break;
       }
@@ -462,8 +476,14 @@ maleoon_fill_extra_features(const struct maleoon_physical_device *pdev,
          lr->bresenhamLines = VK_TRUE;
          lr->smoothLines = VK_FALSE;
          lr->stippledRectangularLines = VK_FALSE;
-         lr->stippledBresenhamLines = VK_FALSE;
+         lr->stippledBresenhamLines = VK_TRUE;
          lr->stippledSmoothLines = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT: {
+         VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT *ns =
+            (VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT *)n;
+         ns->nonSeamlessCubeMap = VK_TRUE;
          break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: {
@@ -631,6 +651,52 @@ maleoon_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
                                                      &pFeatures->features);
    }
    maleoon_fill_extra_features(pdev, &pFeatures->features, pFeatures->pNext);
+}
+
+/* On UMA without swappable GPU pages, libhvgr.so reports 100% of system RAM
+ * as a single DEVICE_LOCAL heap, causing Mesa Zink's pb_cache (heap / 8) to
+ * retain up to ~930 MB of unswappable hvgr_kmd pages per process. Clamp the
+ * reported Vulkan heap size to 1/3 of RAM (clamped to [1 GiB, 4 GiB]) so
+ * multi-process Wayland desktops do not exhaust RAM under memory pressure. */
+static void
+maleoon_clamp_memory_heaps(VkPhysicalDeviceMemoryProperties *mp)
+{
+   for (uint32_t i = 0; i < mp->memoryHeapCount; i++) {
+      VkDeviceSize sz = mp->memoryHeaps[i].size;
+      VkDeviceSize budget = sz / 3;
+      if (budget < (1ULL << 30))
+         budget = MIN2(sz, 1ULL << 30);
+      if (budget > (4ULL << 30))
+         budget = 4ULL << 30;
+      mp->memoryHeaps[i].size = budget;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_GetPhysicalDeviceMemoryProperties(
+   VkPhysicalDevice physicalDevice,
+   VkPhysicalDeviceMemoryProperties *pMemoryProperties)
+{
+   VK_FROM_HANDLE(maleoon_physical_device, pdev, physicalDevice);
+   pdev->dispatch_table.GetPhysicalDeviceMemoryProperties(
+      pdev->dispatch_handle, pMemoryProperties);
+   maleoon_clamp_memory_heaps(pMemoryProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+maleoon_GetPhysicalDeviceMemoryProperties2(
+   VkPhysicalDevice physicalDevice,
+   VkPhysicalDeviceMemoryProperties2 *pMemoryProperties)
+{
+   VK_FROM_HANDLE(maleoon_physical_device, pdev, physicalDevice);
+   if (pdev->dispatch_table.GetPhysicalDeviceMemoryProperties2) {
+      pdev->dispatch_table.GetPhysicalDeviceMemoryProperties2(
+         pdev->dispatch_handle, pMemoryProperties);
+   } else {
+      pdev->dispatch_table.GetPhysicalDeviceMemoryProperties(
+         pdev->dispatch_handle, &pMemoryProperties->memoryProperties);
+   }
+   maleoon_clamp_memory_heaps(&pMemoryProperties->memoryProperties);
 }
 
 static void

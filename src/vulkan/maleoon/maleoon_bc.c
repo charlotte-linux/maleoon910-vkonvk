@@ -328,13 +328,15 @@ bc_free_img_meta_locked(struct maleoon_device *dev, struct maleoon_bc_img_meta *
 void
 maleoon_bc_image_destroy(struct maleoon_device *dev, VkImage image)
 {
-   if (!dev->bc_img_map || !image)
+   if (!dev->bc_img_map || !image ||
+       __atomic_load_n(&dev->bc_img_count, __ATOMIC_ACQUIRE) == 0)
       return;
    simple_mtx_lock(&dev->state_mutex);
    struct maleoon_bc_img_meta *meta =
       _mesa_hash_table_u64_search(dev->bc_img_map, (uint64_t)(uintptr_t)image);
    if (meta) {
       _mesa_hash_table_u64_remove(dev->bc_img_map, (uint64_t)(uintptr_t)image);
+      __atomic_sub_fetch(&dev->bc_img_count, 1, __ATOMIC_RELEASE);
       bc_free_img_meta_locked(dev, meta);
    }
    simple_mtx_unlock(&dev->state_mutex);
@@ -375,7 +377,8 @@ maleoon_bc_cmd_copy_buffer_to_image(struct maleoon_cmd_buffer *cb,
                                     const VkBufferImageCopy *pRegions)
 {
    struct maleoon_device *dev = cb->device;
-   if (!dev->bc_img_map || !dstImage || !regionCount)
+   if (!dev->bc_img_map || !dstImage || !regionCount ||
+       __atomic_load_n(&dev->bc_img_count, __ATOMIC_ACQUIRE) == 0)
       return false;
 
    simple_mtx_lock(&dev->state_mutex);
